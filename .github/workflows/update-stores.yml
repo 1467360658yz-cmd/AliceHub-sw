@@ -1,0 +1,431 @@
+name: Update Self-Hosted Stores
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (leave empty for latest release)'
+        required: false
+        default: ''
+  # Called by the "release" job of build.yml: releases created with GITHUB_TOKEN do not fire the
+  # "release" event above, so the release job runs this workflow itself.
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to publish'
+        type: string
+        required: true
+
+concurrency:
+  group: update-self-hosted-stores
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-stores:
+    name: Build & Publish F-Droid / SideStore / HBAS
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve target release
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
+          EVENT_DRAFT: ${{ github.event.release.draft }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local attempt=1 max=4 delay=3
+            while true; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -ge "$max" ]; then return 1; fi
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          LATEST_TAG=$(retry gh release view --repo "${GITHUB_REPOSITORY}" --json tagName -q .tagName)
+          if [ "${EVENT_NAME}" = "release" ]; then
+            if [ "${EVENT_DRAFT}" = "true" ] || [ "${EVENT_PRERELEASE}" = "true" ]; then
+              echo "Skipping draft/prerelease ${EVENT_TAG}"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "${EVENT_TAG}" != "${LATEST_TAG}" ]; then
+              echo "Skipping non-latest release ${EVENT_TAG} (latest is ${LATEST_TAG})"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TARGET_TAG="${EVENT_TAG}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TARGET_TAG="${INPUT_TAG}"
+          else
+            TARGET_TAG="${LATEST_TAG}"
+          fi
+
+          REL_JSON="${RUNNER_TEMP}/release.json"
+          retry gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json tagName,publishedAt,body,assets > "${REL_JSON}"
+
+          PUB=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publishedAt"])' "${REL_JSON}")
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "published=${PUB}" >> "$GITHUB_OUTPUT"
+          echo "Target release: ${TARGET_TAG} (${PUB})"
+
+      - name: Set up JDK 17
+        if: steps.rel.outputs.skip != 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Prepare build tools (Android build-tools, Pillow, fonts)
+        if: steps.rel.outputs.skip != 'true'
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT_DIR=$(ls -d "${SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "${BT_DIR}" ] || [ ! -x "${BT_DIR}/apksigner" ] || [ ! -x "${BT_DIR}/aapt2" ]; then
+            echo "::error::Android build-tools (aapt2 + apksigner) not found under ${SDK_ROOT}"
+            exit 1
+          fi
+          echo "${BT_DIR}" >> "$GITHUB_PATH"
+          echo "Using Android build-tools: ${BT_DIR}"
+
+          if ! python3 -c "import PIL" 2>/dev/null; then
+            python3 -m pip install --quiet --only-binary=:all: pillow==13.0.0
+          fi
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+            sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+            fi
+            sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+            for attempt in 1 2 3; do
+              sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core && break
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 5))
+            done
+          fi
+
+      - name: Download release assets
+        if: steps.rel.outputs.skip != 'true'
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local attempt=1 max=4 delay=3
+            while true; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -ge "$max" ]; then return 1; fi
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          DL_DIR="${RUNNER_TEMP}/release_assets"
+          mkdir -p "${DL_DIR}"
+          retry gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --clobber \
+            --pattern '*.apk' \
+            --pattern '*.ipa' \
+            --pattern '*switch*.zip' \
+            --dir "${DL_DIR}"
+
+          APK=$(ls -1 "${DL_DIR}"/*.apk 2>/dev/null | head -n 1 || true)
+          IPA=$(ls -1 "${DL_DIR}"/*.ipa 2>/dev/null | head -n 1 || true)
+          SWZIP=$(ls -1 "${DL_DIR}"/*switch*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "${APK}" ] || [ -z "${IPA}" ] || [ -z "${SWZIP}" ]; then
+            echo "::error::Missing one or more required assets (.apk, .ipa, *switch*.zip) in release ${TAG}"
+            ls -la "${DL_DIR}"
+            exit 1
+          fi
+
+          # Older releases may lack some desktop packages.
+          for platform in macos macos_intel windows; do
+            case "$platform" in
+              macos) suffix=macos-arm64.zip ;;
+              macos_intel) suffix=macos-x86_64.zip ;;
+              windows) suffix=windows-x86_64-setup.exe ;;
+            esac
+            name="AliceHub-${TAG}-${suffix}"
+            if jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "${RUNNER_TEMP}/release.json" >/dev/null; then
+              retry gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber --pattern "$name" --dir "$DL_DIR"
+              echo "$platform=$DL_DIR/$name" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+          # Optional Steam Deck AppImage (SDL / gamepad build, named "Linux" before the rename)
+          # and Linux Flatpak bundle (KDE desktop client); skip cleanly only if absent from release.json.
+          APPIMAGE=""
+          APPIMAGE_ASSET=$(jq -r '
+            ([.assets[].name | select(endswith("-steamdeck-x86_64.AppImage"))] +
+             [.assets[].name | select(endswith(".AppImage"))])[0] // empty
+          ' "${RUNNER_TEMP}/release.json")
+          if [ -n "${APPIMAGE_ASSET}" ]; then
+            retry gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --clobber --pattern "${APPIMAGE_ASSET}" --dir "${DL_DIR}"
+            APPIMAGE="${DL_DIR}/${APPIMAGE_ASSET}"
+            test -f "${APPIMAGE}"
+          fi
+
+          LINUX_FLATPAK=""
+          FLATPAK_ASSET=$(jq -r '
+            [.assets[].name | select(endswith("-linux-x86_64.flatpak"))][0] // empty
+          ' "${RUNNER_TEMP}/release.json")
+          if [ -n "${FLATPAK_ASSET}" ]; then
+            retry gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --clobber --pattern "${FLATPAK_ASSET}" --dir "${DL_DIR}"
+            LINUX_FLATPAK="${DL_DIR}/${FLATPAK_ASSET}"
+            test -f "${LINUX_FLATPAK}"
+          fi
+
+          echo "apk=${APK}" >> "$GITHUB_OUTPUT"
+          echo "ipa=${IPA}" >> "$GITHUB_OUTPUT"
+          echo "switch_zip=${SWZIP}" >> "$GITHUB_OUTPUT"
+          echo "appimage=${APPIMAGE}" >> "$GITHUB_OUTPUT"
+          echo "linux_flatpak=${LINUX_FLATPAK}" >> "$GITHUB_OUTPUT"
+
+      - name: Build F-Droid, SideStore, and HBAS repositories
+        if: steps.rel.outputs.skip != 'true'
+        env:
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+          FDROID_KEY_PASSWORD: ${{ secrets.FDROID_KEY_PASSWORD }}
+          TAG: ${{ steps.rel.outputs.tag }}
+          PUBLISHED: ${{ steps.rel.outputs.published }}
+          APK_PATH: ${{ steps.assets.outputs.apk }}
+          IPA_PATH: ${{ steps.assets.outputs.ipa }}
+          SWITCH_ZIP_PATH: ${{ steps.assets.outputs.switch_zip }}
+          MACOS_PATH: ${{ steps.assets.outputs.macos }}
+          MACOS_INTEL_PATH: ${{ steps.assets.outputs.macos_intel }}
+          WINDOWS_PATH: ${{ steps.assets.outputs.windows }}
+          APPIMAGE_PATH: ${{ steps.assets.outputs.appimage }}
+          LINUX_FLATPAK_PATH: ${{ steps.assets.outputs.linux_flatpak }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${RUNNER_TEMP}/fdroid-repo-keystore.p12"
+          trap 'rm -f "${KS_PATH}"' EXIT
+          CLEAN_KS_B64=$(printf '%s' "${FDROID_KEYSTORE_BASE64:-}" | tr -d '\r\n')
+          if [ -z "${CLEAN_KS_B64}" ]; then
+            echo "::error::FDROID_KEYSTORE_BASE64 secret is missing or empty."
+            exit 1
+          fi
+          (umask 077 && printf '%s' "${CLEAN_KS_B64}" | base64 -d > "${KS_PATH}")
+          chmod 600 "${KS_PATH}"
+          if [ ! -s "${KS_PATH}" ]; then
+            echo "::error::Decoded F-Droid keystore ${KS_PATH} is empty."
+            exit 1
+          fi
+
+          NOTES=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("body") or "")' "${RUNNER_TEMP}/release.json")
+          EXTRA_ARGS=()
+          if [ -n "${MACOS_PATH:-}" ]; then EXTRA_ARGS+=(--macos "$MACOS_PATH"); fi
+          if [ -n "${MACOS_INTEL_PATH:-}" ]; then EXTRA_ARGS+=(--macos-intel "$MACOS_INTEL_PATH"); fi
+          if [ -n "${WINDOWS_PATH:-}" ]; then EXTRA_ARGS+=(--windows "$WINDOWS_PATH"); fi
+          if [ -n "${APPIMAGE_PATH:-}" ] && [ -f "${APPIMAGE_PATH}" ]; then
+            EXTRA_ARGS+=(--steamdeck-appimage "${APPIMAGE_PATH}")
+          fi
+          if [ -n "${LINUX_FLATPAK_PATH:-}" ] && [ -f "${LINUX_FLATPAK_PATH}" ]; then
+            EXTRA_ARGS+=(--linux-flatpak "${LINUX_FLATPAK_PATH}")
+          fi
+          python3 scripts/build_stores.py \
+            --tag "${TAG}" \
+            --published "${PUBLISHED}" \
+            --release-notes="${NOTES}" \
+            --apk "${APK_PATH}" \
+            --ipa "${IPA_PATH}" \
+            --switch-zip "${SWITCH_ZIP_PATH}" \
+            "${EXTRA_ARGS[@]}" \
+            --fdroid-keystore "${KS_PATH}" \
+            --live-fdroid-index "https://store.000.moe/fdroid/repo/index-v1.json" \
+            --out "${RUNNER_TEMP}/store_out"
+
+          rm -f "${KS_PATH}"
+
+      - name: Clean up F-Droid keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/fdroid-repo-keystore.p12"
+
+      - name: Upload self-hosted stores to Cloudflare R2
+        if: steps.rel.outputs.skip != 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          python3 scripts/upload_stores_r2.py \
+            --dir "${RUNNER_TEMP}/store_out" \
+            --bucket alicehub-store \
+            --workers 4 \
+            --skip-summary \
+            --prune-old
+
+      - name: Verify live store endpoints
+        if: steps.rel.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+          MACOS_PATH: ${{ steps.assets.outputs.macos }}
+          MACOS_INTEL_PATH: ${{ steps.assets.outputs.macos_intel }}
+          WINDOWS_PATH: ${{ steps.assets.outputs.windows }}
+          APPIMAGE_PATH: ${{ steps.assets.outputs.appimage }}
+          LINUX_FLATPAK_PATH: ${{ steps.assets.outputs.linux_flatpak }}
+        run: |
+          python3 - << 'PY'
+          import datetime, email.utils, hashlib, http.client, json, math, os, time, urllib.error, urllib.parse, urllib.request
+
+          base = "https://store.000.moe"
+          tag = os.environ["TAG"]
+          transient_codes = {408, 429, 500, 502, 503, 504}
+
+          def parse_retry_after(header_value):
+              if not header_value:
+                  return None
+              raw = header_value.strip()
+              if not raw:
+                  return None
+              try:
+                  val = float(raw)
+                  if math.isfinite(val):
+                      return max(0.0, min(val, 60.0))
+              except ValueError:
+                  pass
+              try:
+                  dt = email.utils.parsedate_to_datetime(raw)
+                  if dt is not None:
+                      if dt.tzinfo is None:
+                          dt = dt.replace(tzinfo=datetime.timezone.utc)
+                      val = dt.timestamp() - time.time()
+                      if math.isfinite(val):
+                          return max(0.0, min(val, 60.0))
+              except (TypeError, ValueError, IndexError, OverflowError):
+                  pass
+              return None
+
+          def retry_delay(attempt, exc=None):
+              if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+                  ra = parse_retry_after(exc.headers.get("Retry-After"))
+                  if ra is not None:
+                      return ra
+              return min(30.0, 3.0 * (2 ** (attempt - 1)))
+
+          def get(path, *, check=None, retries=5, timeout=30):
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  cb = f"{int(time.time())}-{attempt}"
+                  req = urllib.request.Request(f"{base}{path}?cb={cb}", headers={"User-Agent": "AliceHub-CI/1.0"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as r:
+                          assert r.status == 200, f"{path} -> {r.status}"
+                          data = r.read()
+                      if check is not None:
+                          check(data)
+                      return data
+                  except urllib.error.HTTPError as exc:
+                      last_err = exc
+                      if exc.code not in transient_codes or attempt >= retries:
+                          raise
+                      time.sleep(retry_delay(attempt, exc))
+                  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError, AssertionError) as exc:
+                      last_err = exc
+                      if attempt >= retries:
+                          raise
+                      time.sleep(retry_delay(attempt))
+              raise last_err
+
+          def verify_download(path, expected_sha256, platform, *, retries=5, timeout=90):
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  url = base + path + ("" if attempt == 1 else f"?cb={int(time.time())}-{attempt}")
+                  req = urllib.request.Request(url, headers={"User-Agent": "AliceHub-CI/1.0"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as r:
+                          assert r.status == 200, f"{path} -> {r.status}"
+                          digest = hashlib.file_digest(r, "sha256").hexdigest()
+                      assert digest == expected_sha256, f"Invalid download for {platform}: {digest} != {expected_sha256}"
+                      return digest
+                  except urllib.error.HTTPError as exc:
+                      last_err = exc
+                      if exc.code not in transient_codes or attempt >= retries:
+                          raise
+                      time.sleep(retry_delay(attempt, exc))
+                  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, AssertionError) as exc:
+                      last_err = exc
+                      if attempt >= retries:
+                          raise
+                      time.sleep(retry_delay(attempt))
+              raise last_err
+
+          def check_landing(raw):
+              text = raw.decode("utf-8")
+              assert "AliceHub" in text, "Landing page missing AliceHub marker"
+              for platform, var in (("steamdeck", "APPIMAGE_PATH"), ("linux-flatpak", "LINUX_FLATPAK_PATH"), ("macos", "MACOS_PATH"), ("macos-intel", "MACOS_INTEL_PATH"), ("windows", "WINDOWS_PATH")):
+                  if os.environ.get(var):
+                      fname = urllib.parse.quote(os.path.basename(os.environ[var]), safe="")
+                      expected_url = f"{base}/{platform}/{fname}"
+                      assert expected_url in text, f"Landing page missing {expected_url}"
+
+          def check_idx2(raw):
+              data = json.loads(raw)
+              assert "io.github.alicehub" in data["packages"], "Missing io.github.alicehub in index-v2.json"
+
+          def check_alt(raw):
+              data = json.loads(raw)
+              assert data["apps"][0]["bundleIdentifier"] == "io.github.alicehub", "Unexpected AltStore bundleIdentifier"
+
+          def check_hbas(raw):
+              hb_obj = json.loads(raw)
+              assert hb_obj["packages"][0]["version"] == tag, f"Expected HBAS version {tag}, got {hb_obj['packages'][0]['version']}"
+
+          landing = get("/", check=check_landing).decode("utf-8")
+          get("/fdroid/repo/entry.jar")
+          idx2 = json.loads(get("/fdroid/repo/index-v2.json", check=check_idx2))
+          assert "io.github.alicehub" in idx2["packages"]
+
+          alt = json.loads(get("/altstore/source.json", check=check_alt))
+          assert alt["apps"][0]["bundleIdentifier"] == "io.github.alicehub"
+
+          hb = json.loads(get("/hbas/repo.json", check=check_hbas))
+          assert hb["packages"][0]["version"] == tag, f"Expected HBAS version {tag}, got {hb['packages'][0]['version']}"
+
+          if os.environ.get("APPIMAGE_PATH"):
+              expected_appimage = os.path.basename(os.environ["APPIMAGE_PATH"])
+              def check_legacy(raw):
+                  leg = json.loads(raw)
+                  assert leg["version"] == tag and leg["filename"] == expected_appimage, f"Stale /linux/latest.json: {leg}"
+              # Legacy alias for pre-rename Steam Deck hubs: same metadata as /steamdeck/latest.json.
+              legacy = json.loads(get("/linux/latest.json", check=check_legacy))
+              assert legacy["filename"].endswith(".AppImage")
+              print("Verified legacy /linux/latest.json alias")
+
+          for platform, var in (("steamdeck", "APPIMAGE_PATH"), ("linux-flatpak", "LINUX_FLATPAK_PATH"), ("macos", "MACOS_PATH"), ("macos-intel", "MACOS_INTEL_PATH"), ("windows", "WINDOWS_PATH")):
+              if not os.environ.get(var):
+                  continue
+              expected_name = os.path.basename(os.environ[var])
+              def check_platform_meta(raw, expected_name=expected_name, platform=platform):
+                  m = json.loads(raw)
+                  assert m["version"] == tag and m["filename"] == expected_name, f"Stale /{platform}/latest.json: {m}"
+              meta = json.loads(get(f"/{platform}/latest.json", check=check_platform_meta))
+              assert meta["downloadUrl"] in landing
+              path = f"/{platform}/{urllib.parse.quote(meta['filename'], safe='')}"
+              assert meta["downloadUrl"] == base + path
+              digest = verify_download(path, meta["sha256"], platform)
+              print(f"Verified {platform} download: {digest}")
+
+          print(f"Verified live https://store.000.moe for release {tag}")
+          PY

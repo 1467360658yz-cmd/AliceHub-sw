@@ -1,0 +1,155 @@
+# Flatpak manifest for AliceHub "Linux" (KDE desktop client) + the engines from the Steam Deck build (cmake/linux).
+#   flatpak-builder --user --install --force-clean build-flatpak linux-desktop/packaging/org.alicehub.AliceHub.yml
+# The engine module uses the same cmake/linux build as the Steam Deck AppImage; it downloads its pinned
+# third-party sources (SDL2, SDL_mixer, libarchive, curl, mbedTLS, cglm) with CMake FetchContent,
+# so that module needs network during the build (build-args: --share=network). A Flathub
+# submission would list those archives as flatpak sources instead.
+app-id: org.alicehub.AliceHub
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: alicehub-linux
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --device=all                              # gamepads
+  - --socket=pulseaudio
+  - --share=network                           # store / patches / updates / WebDAV / translation (opt-in in the app)
+  - --share=ipc
+  - --talk-name=org.kde.StatusNotifierWatcher # tray
+  - --talk-name=org.freedesktop.secrets       # QtKeychain (Secret Service)
+  - --talk-name=org.kde.kwalletd6
+  - --talk-name=org.kde.kglobalaccel          # privacy hotkey
+  - --filesystem=xdg-download:ro              # import archives from ~/Downloads
+  - --filesystem=xdg-pictures/AliceHub:create # save screenshots to ~/Pictures/AliceHub
+cleanup:
+  - /include
+  - /lib/cmake
+  - /lib/pkgconfig
+modules:
+  - name: libsecret                           # Secret Service client used by QtKeychain (GNOME Keyring / KWallet)
+    buildsystem: meson
+    config-opts:
+      - -Dmanpage=false
+      - -Dvapi=false
+      - -Dgtk_doc=false
+      - -Dintrospection=false
+      - -Dcrypto=disabled
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/libsecret/0.21/libsecret-0.21.4.tar.xz
+        sha256: 163d08d783be6d4ab9a979ceb5a4fecbc1d9660d3c34168c581301cd53912b20
+
+  - name: qtkeychain
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_WITH_QT6=ON
+      - -DBUILD_TRANSLATIONS=OFF
+      - -DBUILD_TEST_APPLICATION=OFF
+    sources:
+      - type: archive
+        url: https://github.com/frankosterfeld/qtkeychain/archive/refs/tags/0.15.0.tar.gz
+        sha256: f4254dc8f0933b06d90672d683eab08ef770acd8336e44dfa030ce041dc2ca22
+
+  - name: libsmb2
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DBUILD_SHARED_LIBS=OFF
+      - -DENABLE_EXAMPLES=OFF
+      - -DENABLE_UTILS=OFF
+      - -DENABLE_LIBKRB5=OFF
+      - -DENABLE_GSSAPI=OFF
+      - -DENABLE_LIBDCERPC=OFF
+      - -DENABLE_LIBQUIC=OFF
+      - -DENABLE_RDMA=OFF
+      - -DENABLE_OPENSSL=OFF
+    sources:
+      - type: archive
+        url: https://github.com/sahlberg/libsmb2/archive/refs/tags/libsmb2-7.0.0.tar.gz
+        sha256: 494c238c7b067781d5ceaa89bb588add88d3e6ad3733fb1f65d296ac23fc5590
+
+  - name: libnfs
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DBUILD_SHARED_LIBS=OFF
+      - -DENABLE_TESTS=OFF
+      - -DENABLE_DOCUMENTATION=OFF
+      - -DENABLE_UTILS=OFF
+      - -DENABLE_EXAMPLES=OFF
+      - -DENABLE_MULTITHREADING=OFF
+      - -DENABLE_NFS4_2=ON
+      - -DENABLE_TLS=OFF
+    sources:
+      - type: archive
+        url: https://github.com/sahlberg/libnfs/archive/refs/tags/libnfs-8.0.1.tar.gz
+        sha256: 03653086471ceddd846077151adc6fda9ebc47118010a196e27f4f2e3e5e32f0
+
+  - name: libssh2
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      - -DBUILD_STATIC_LIBS=ON
+      - -DBUILD_SHARED_LIBS=OFF
+      - -DBUILD_EXAMPLES=OFF
+      - -DBUILD_TESTING=OFF
+      - -DCRYPTO_BACKEND=OpenSSL
+    sources:
+      - type: archive
+        url: https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.xz
+        sha256: 9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769
+
+  - name: alicehub-engines
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      # Build only the three native engines + shared runtime assets (skip the SDL Hub binary and its JPEG artwork;
+      # alicehub-linux embeds WebP cover art directly as Qt resources).
+      - cmake -G Ninja -S cmake/linux -B build-engines -DCMAKE_BUILD_TYPE=Release -DALICEHUB_DESKTOP_POSIX_IPC=ON -DALICEHUB_BUILD_SDL_HUB=OFF -DALICEHUB_APP_VERSION=flatpak
+      - cmake --build build-engines --parallel "${FLATPAK_BUILDER_N_JOBS:-$(nproc)}"
+      - install -Dm755 -t /app/lib/alicehub build-engines/AppDir/usr/bin/xsystem4 build-engines/AppDir/usr/bin/xsystem35 build-engines/AppDir/usr/bin/system3
+      - cp -a build-engines/AppDir/usr/lib/. /app/lib/
+      - mkdir -p /app/share/alicehub && cp -a build-engines/AppDir/usr/share/alicehub/. /app/share/alicehub/
+    sources:
+      - type: dir
+        path: ../../cmake
+        dest: cmake
+      - type: dir
+        path: ../../xsystem4
+        dest: xsystem4
+        skip:
+          - test
+      - type: dir
+        path: ../../xsystem35
+        dest: xsystem35
+        skip:
+          - test
+          - doc
+          - tools
+      - type: dir
+        path: ../../licenses
+        dest: licenses
+      - type: file
+        path: ../../LICENSE
+
+  - name: alicehub-linux
+    buildsystem: cmake-ninja
+    builddir: true
+    subdir: linux-desktop
+    # Because .git is skipped below, stage `git rev-parse HEAD > linux-desktop/GIT_COMMIT` before
+    # invoking flatpak-builder (or pass -DALICEHUB_GIT_COMMIT=<sha>) so update checks embed the SHA.
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DALICEHUB_DESKTOP_TESTS=OFF
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - build-desktop
+          - build-flatpak
+          - .flatpak-builder

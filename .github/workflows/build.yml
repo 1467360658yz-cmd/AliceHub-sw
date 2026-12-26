@@ -1,0 +1,1650 @@
+name: Build
+
+on:
+  push:
+    # Branch pushes (including PR merges into main) intentionally do not re-run the full multi-platform
+    # build: PRs already run CI, and releases/manual builds run via workflow_dispatch or a release tag.
+    # Release tags are the 7-character commit SHA of the released commit (e.g. 5690699), the same
+    # convention every client's updater relies on. Pushing such a tag builds + publishes that commit
+    # (job "release"); the usual way is the workflow_dispatch input below. See RELEASING.md.
+    tags: [ '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' ]
+  pull_request:
+    # Website-only changes (alice.000.moe) don't need the full multi-platform build; pages.yml deploys them.
+    # docs/game-sort-vndb-snapshot.json is left out on purpose: the Android catalog tests read it.
+    paths-ignore:
+      - '**/*.md'
+      - '.github/FUNDING.yml'
+      - 'docs/.nojekyll'
+      - 'docs/CNAME'
+      - 'docs/index.html'
+      - 'docs/site.css'
+      - 'docs/site.js'
+      - 'docs/assets/**'
+      - 'docs/vendor/**'
+      - 'scripts/verify_site.py'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish a release of this commit (GitHub Release, self-hosted stores, website). Must be run on main.'
+        type: boolean
+        required: false
+        default: false
+      notes:
+        description: 'Release notes: change list (markdown bullets) to use instead of the auto-generated one'
+        type: string
+        required: false
+        default: ''
+
+# Keep the latest build per PR or pushed branch. Tags and manual runs can
+# publish releases, so each must retain its own group even on the same ref.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.event.pull_request.number ||
+      github.event_name == 'push' && github.ref_type == 'branch' && github.ref ||
+      github.run_id }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.ref_type == 'branch') }}
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    env:
+      ABI_NAMES: arm64-v8a
+      ANDROID_API_LEVEL: 26
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('project/gradle/**', 'project/**/*.gradle*', 'project/gradle.properties') }}
+          restore-keys: |
+            android-gradle-v1-${{ runner.os }}-
+
+      - name: Install Dependencies
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            SDK_NINJA=$(ls -d "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"/cmake/*/bin/ninja 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$SDK_NINJA" ]; then
+              echo "$(dirname "$SDK_NINJA")" >> "$GITHUB_PATH"
+              export PATH="$(dirname "$SDK_NINJA"):$PATH"
+            fi
+          fi
+          MISSING=""
+          for cmd in ninja:ninja-build bison:bison flex:flex autoconf:autoconf automake:automake libtoolize:libtool pkg-config:pkg-config; do
+            bin="${cmd%%:*}"
+            pkg="${cmd##*:}"
+            command -v "$bin" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
+          done
+          if [ -n "$MISSING" ]; then
+            sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+            fi
+            sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+            for attempt in 1 2 3; do
+              sudo apt-get update && sudo apt-get install -y $MISSING && break
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 5))
+            done
+          fi
+
+      - name: Identify Android native toolchain
+        id: toolchain
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK: ${NDK}"
+          cmake --version
+          ninja --version
+          ID=$({ echo "${NDK}"; cmake --version; ninja --version; command -v ninja; } | sha256sum | cut -d ' ' -f 1)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android native dependencies and downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/arm64-v8a/*
+            build/arm64-v8a/.ninja_log
+            build/arm64-v8a/.ninja_deps
+            !build/arm64-v8a/archive_jni-prefix
+            !build/arm64-v8a/sync_jni-prefix
+            !build/arm64-v8a/xsystem4-prefix
+            !build/arm64-v8a/xsystem35-prefix
+            !build/arm64-v8a/system3-prefix
+          key: android-native-v1-${{ runner.os }}-${{ env.ABI_NAMES }}-api${{ env.ANDROID_API_LEVEL }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'build-shared-libs.sh', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            android-native-v1-${{ runner.os }}-${{ env.ABI_NAMES }}-api${{ env.ANDROID_API_LEVEL }}-${{ steps.toolchain.outputs.id }}-
+
+      - name: Cache Android FetchContent downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/arm64-v8a/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build/arm64-v8a/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+            build/arm64-v8a/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build/arm64-v8a/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+          key: android-fetchcontent-v1-${{ hashFiles('xsystem4/CMakeLists.txt', 'cmake/system3/CMakeLists.txt') }}
+          restore-keys: |
+            android-fetchcontent-v1-
+
+      - name: Build Native Libraries
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          sed -i 's/\r$//' ./build-shared-libs.sh ./collect-licenses.sh
+          chmod +x ./build-shared-libs.sh ./collect-licenses.sh
+          ./build-shared-libs.sh
+
+      - name: Build APK
+        id: build_apk
+        run: |
+          set -euo pipefail
+          cd project
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n' | base64 -d > keystore.jks
+            chmod 600 keystore.jks
+            if [ ! -s keystore.jks ]; then
+              rm -f keystore.jks
+              echo "::error::Decoded project/keystore.jks is empty."
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            SIGN_PROP="-PCI_REQUIRE_RELEASE_SIGNING=true"
+            APK_OUT="../AliceHub-arm64-v8a.apk"
+          elif [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -z "${KEYSTORE_BASE64:-}" ] && [ -z "${KEYSTORE_PASSWORD:-}" ] && [ -z "${KEY_ALIAS:-}" ] && [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "::notice::Release signing secrets are unavailable on this pull request; building debug-signed release APK for CI verification."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            SIGN_PROP="-PCI_REQUIRE_RELEASE_SIGNING=false"
+            APK_OUT="../AliceHub-arm64-v8a-debug-signed.apk"
+          else
+            echo "::error::Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are required in CI; debug signing fallback is forbidden."
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          # Version = plain short commit hash (no "main-" / ref prefix): it is what the updaters,
+          # F-Droid versionName and the release tag all use.
+          APP_VER="${SHORT_SHA}"
+          ./gradlew assembleRelease \
+            "-PAPP_VERSION_NAME=${APP_VER}" \
+            "${SIGN_PROP}"
+          cp app/build/outputs/apk/release/app-release.apk "${APK_OUT}"
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+
+      - name: Verify APK Signature
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(ls -1 "${SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "::error::apksigner not found under ${SDK_ROOT}/build-tools"
+            exit 1
+          fi
+
+          if [ "${APK_SIGNED}" != "true" ]; then
+            "${APKSIGNER}" verify AliceHub-arm64-v8a-debug-signed.apk
+            echo "Verified debug-signed pull request APK (release keystore verification skipped when signing secrets are unavailable)"
+            exit 0
+          fi
+
+          "${APKSIGNER}" verify AliceHub-arm64-v8a.apk
+          # minSdkVersion is 26 (>= 24), so release APKs use V2 + V3 signing without obsolete JAR V1.
+          VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs AliceHub-arm64-v8a.apk)
+          echo "${VERIFY_OUT}"
+
+          for expected_line in \
+            "Verified using v1 scheme (JAR signing): false" \
+            "Verified using v2 scheme (APK Signature Scheme v2): true" \
+            "Verified using v3 scheme (APK Signature Scheme v3): true" \
+            "Number of signers: 1"; do
+            if ! printf '%s\n' "${VERIFY_OUT}" | grep -Fq "${expected_line}"; then
+              echo "::error::APK signature check failed: missing '${expected_line}'"
+              exit 1
+            fi
+          done
+
+          APK_SHA256=$(printf '%s\n' "${VERIFY_OUT}" \
+            | awk '/^(Signer #1|V[0-9.]+ Signer:)[[:space:]]+certificate SHA-256 digest:[[:space:]]*/ && !found { sub(/^.*certificate SHA-256 digest:[[:space:]]*/, ""); gsub(/[[:space:]]/, ""); print tolower($0); found=1 }')
+          KEYTOOL_OUT=$(LC_ALL=C keytool -list -v -keystore project/keystore.jks -alias "${KEY_ALIAS}" -storepass:env KEYSTORE_PASSWORD)
+          EXPECTED_SHA256=$(printf '%s\n' "${KEYTOOL_OUT}" \
+            | awk '{ line = tolower($0) } line ~ /^[[:space:]]*sha-?256:[[:space:]]*/ && !found { sub(/^[[:space:]]*sha-?256:[[:space:]]*/, "", line); gsub(/[:[:space:]]/, "", line); print line; found=1 }')
+
+          if [ -z "${APK_SHA256}" ] || [ -z "${EXPECTED_SHA256}" ]; then
+            echo "::error::Failed to extract certificate SHA-256 (apk='${APK_SHA256}', expected='${EXPECTED_SHA256}')"
+            exit 1
+          fi
+          if [ "${APK_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "::error::APK signer SHA-256 (${APK_SHA256}) does not match release keystore (${EXPECTED_SHA256})"
+            exit 1
+          fi
+          echo "Verified V2 + V3 APK signature matches release keystore (SHA-256: ${APK_SHA256})"
+        env:
+          APK_SIGNED: ${{ steps.build_apk.outputs.signed }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+
+      - name: Clean Up Keystore
+        if: always()
+        run: rm -f project/keystore.jks
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-arm64-v8a' || 'AliceHub-arm64-v8a-debug-signed' }}
+          path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-arm64-v8a.apk' || 'AliceHub-arm64-v8a-debug-signed.apk' }}
+          if-no-files-found: error
+
+  switch:
+    name: Build Switch homebrew
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install host build tools
+        run: apt-get update && apt-get install -y --no-install-recommends bison flex gcc libc6-dev python3 python3-pil zlib1g-dev libarchive-dev pkg-config libpng-dev libjpeg-dev
+
+      - name: Test Switch hub model
+        run: python3 -m unittest discover -s xsystem4/test/native -p test_switch_hub.py
+
+      - name: Cache Switch ExternalProject and FetchContent downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build-switch/libffi-prefix/src/*.tar.*
+            build-switch/libopus-prefix/src/*.tar.*
+            build-switch/libsndfile-prefix/src/*
+            !build-switch/libsndfile-prefix/src/libsndfile
+            !build-switch/libsndfile-prefix/src/libsndfile-build
+            !build-switch/libsndfile-prefix/src/libsndfile-stamp
+            build-switch/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build-switch/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+            build-switch/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build-switch/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+          key: switch-deps-v1-${{ hashFiles('cmake/switch/CMakeLists.txt', 'cmake/system3/CMakeLists.txt', 'xsystem4/CMakeLists.txt') }}
+          restore-keys: |
+            switch-deps-v1-
+
+      - name: Build Switch NROs
+        shell: bash
+        run: |
+          export PATH="$DEVKITPRO/portlibs/switch/bin:$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
+          aarch64-none-elf-cmake -G Ninja -S cmake/switch -B build-switch -DCMAKE_BUILD_TYPE=Release
+          NPROC=$(nproc)
+          CMAKE_BUILD_PARALLEL_LEVEL="${NPROC}" cmake --build build-switch --parallel "${NPROC}"
+
+      - name: Upload Switch NROs
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-switch
+          path: build-switch/artifacts/*.nro
+          if-no-files-found: error
+
+  psvita:
+    name: Build PlayStation Vita VPK
+    runs-on: ubuntu-latest
+    container: vitasdk/vitasdk
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install host build tools
+        run: apt-get update && apt-get install -y --no-install-recommends bison flex gcc libc6-dev python3 python3-pil zlib1g-dev
+
+      - name: Cache PS Vita FetchContent downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build-vita/_deps/*-subbuild/*-populate-prefix/src/*
+            !build-vita/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+          key: psvita-deps-v1-${{ hashFiles('cmake/vita/CMakeLists.txt', 'cmake/system3/CMakeLists.txt', 'xsystem4/CMakeLists.txt') }}
+          restore-keys: |
+            psvita-deps-v1-
+
+      - name: Build PS Vita multi-SELF VPK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD" || true
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ALICEHUB_SHORT_SHA="${SHORT_SHA}" \
+            VITA_BUILD_DIR="$PWD/build-vita" \
+            VITA_VPK_OUT="$PWD/AliceHub-${SHORT_SHA}-psvita.vpk" \
+            bash cmake/vita/build-vpk.sh
+          ls -lh "AliceHub-${SHORT_SHA}-psvita.vpk"
+
+      - name: Test PS Vita port and validate VPK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ALICEHUB_TEST_VPK="$PWD/AliceHub-${SHORT_SHA}-psvita.vpk" \
+            PYTHONPATH=xsystem4/test/native python3 -B -m unittest -v \
+              test_vita_port test_xsystem35_touch_rightclick_regressions \
+              test_savefile_stream_and_ios_mmap_regressions
+
+      - name: Upload PS Vita VPK
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-psvita
+          path: AliceHub-*-psvita.vpk
+          if-no-files-found: error
+
+  ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      IOS_BUILD_NUMBER: ${{ github.run_number }}
+      IOS_MARKETING_VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Xcode 26
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: '^26.0'
+
+      - name: Install build tools
+        run: brew install cmake ninja autoconf automake libtool bison flex pkgconf xcodegen
+
+      - name: Identify native toolchain
+        id: toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ID=$({ xcodebuild -version; brew list --versions cmake ninja autoconf automake libtool bison flex pkgconf; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache native libraries and downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ios/build/iphoneos/*
+            ios/build/iphoneos/.ninja_log
+            ios/build/iphoneos/.ninja_deps
+            !ios/build/iphoneos/xsystem4-prefix
+            !ios/build/iphoneos/xsystem35-prefix
+            !ios/build/iphoneos/system3-prefix
+            !ios/build/iphoneos/alicehub_sync_transport-prefix
+          key: ios-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('ios/CMakeLists.txt', 'ios/build-native.sh', 'ios/*.cmake', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            ios-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-
+
+      - name: Build unsigned IPA
+        run: |
+          ios/build-app.sh ipa
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          cp ios/build/AliceHub.ipa "ios/build/AliceHub-${SHORT_SHA}-ios-unsigned.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-ios-unsigned
+          path: ios/build/AliceHub-*-ios-unsigned.ipa
+          if-no-files-found: error
+
+  # Steam Deck build: the SDL / gamepad-first hub that shares its UI with Switch (formerly "Linux").
+  # The KDE desktop client in linux-desktop/ is the "Linux" build (jobs linux-test / linux-flatpak below).
+  steamdeck:
+    name: Build Steam Deck AppImage
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Ubuntu 22.04 build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          for attempt in 1 2 3; do
+            apt-get update && apt-get install -y --no-install-recommends \
+              cmake ninja-build pkg-config bison flex gcc g++ python3 python3-pil \
+              curl file desktop-file-utils zstd \
+              libsdl2-dev libpipewire-0.3-dev libfreetype-dev libpng-dev libjpeg-dev \
+              libturbojpeg0-dev libwebp-dev liblzma-dev libbz2-dev libzstd-dev \
+              libarchive-dev zlib1g-dev libffi-dev libsndfile1-dev libgles-dev \
+              ca-certificates git && break
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Cache Steam Deck FetchContent tarballs
+        uses: actions/cache@v5
+        with:
+          path: build-linux/_deps/*-subbuild/*-populate-prefix/src/*.tar.*
+          key: linux-fetchcontent-v2-${{ hashFiles('cmake/linux/CMakeLists.txt', 'cmake/system3/CMakeLists.txt', 'xsystem4/CMakeLists.txt') }}
+          restore-keys: |
+            linux-fetchcontent-v2-
+
+      - name: Configure and build Steam Deck AppDir
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}" || true
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ -z "${SHORT_SHA}" ]; then
+            SHORT_SHA=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
+          fi
+          # Version = plain short commit hash (no "main-" / ref prefix): it is what the updaters,
+          # F-Droid versionName and the release tag all use.
+          APP_VER="${SHORT_SHA}"
+          cmake -G Ninja -S cmake/linux -B build-linux \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DALICEHUB_APP_VERSION="${APP_VER}"
+          cmake --build build-linux --parallel
+
+      - name: Test Switch/Hub shared native model
+        run: python3 -m unittest discover -s xsystem4/test/native -p test_switch_hub.py
+
+      - name: Headless Steam Deck smoke test
+        run: |
+          set -euo pipefail
+          export SDL_VIDEODRIVER=dummy
+          export SDL_AUDIODRIVER=dummy
+          SMOKE_DATA=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DATA"' EXIT
+          export ALICEHUB_DATA_DIR="$SMOKE_DATA"
+
+          for bin in AliceHub xsystem4 xsystem35 system3; do
+            BIN_PATH="build-linux/AppDir/usr/bin/${bin}"
+            test -x "${BIN_PATH}"
+            file "${BIN_PATH}"
+            LDD_OUT=$(ldd "${BIN_PATH}")
+            if printf '%s\n' "${LDD_OUT}" | grep -iq "not found"; then
+              echo "::error::Missing shared library for ${BIN_PATH}"
+              printf '%s\n' "${LDD_OUT}"
+              exit 1
+            fi
+            if printf '%s\n' "${LDD_OUT}" | grep -Eq "libxml2|libicudata|libicuuc|libfluidsynth|libglib-2|libcurl|libcrypto|libgnutls|libarchive|libSDL2_mixer"; then
+              echo "::error::Unexpected heavy dynamic library linked by ${BIN_PATH}"
+              printf '%s\n' "${LDD_OUT}"
+              exit 1
+            fi
+          done
+
+          SDL_SO="build-linux/AppDir/usr/lib/libSDL2-2.0.so.0"
+          test -f "${SDL_SO}"
+          SDL_NEEDED=$(readelf -d "${SDL_SO}" | grep '(NEEDED)' || true)
+          if printf '%s\n' "${SDL_NEEDED}" | grep -Eq "libpulse|libsystemd|libdbus|libwayland|libX11|libXext|libxcb|libxkbcommon|libdecor|libasound|libdrm|libgbm|libGLESv2"; then
+            echo "::error::Bundled libSDL2-2.0.so.0 unexpectedly hard-links host display/audio libraries"
+            printf '%s\n' "${SDL_NEEDED}"
+            exit 1
+          fi
+
+          run_smoke() {
+            set +e
+            timeout 3 "$@"
+            local rc=$?
+            set -e
+            if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]; then
+              echo "::error::Smoke test failed for '$*' (exit ${rc})"
+              exit "${rc}"
+            fi
+          }
+
+          run_smoke build-linux/AppDir/usr/bin/xsystem4 --version
+          run_smoke build-linux/AppDir/usr/bin/xsystem35 -version
+          run_smoke build-linux/AppDir/usr/bin/AliceHub
+
+      - name: Cache linuxdeploy
+        uses: actions/cache@v5
+        with:
+          path: .cache/linuxdeploy
+          key: linuxdeploy-x86_64-1-alpha-20251107-1
+
+      - name: Package Steam Deck AppImage
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ -z "${SHORT_SHA}" ]; then
+            SHORT_SHA=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
+          fi
+          export LINUXDEPLOY_BIN="${GITHUB_WORKSPACE}/.cache/linuxdeploy/linuxdeploy-x86_64.AppImage"
+          chmod +x cmake/linux/build-appimage.sh
+          ./cmake/linux/build-appimage.sh build-linux "AliceHub-${SHORT_SHA}-steamdeck-x86_64.AppImage"
+
+      - name: Upload Steam Deck AppImage
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-steamdeck-x86_64
+          path: AliceHub-*-steamdeck-x86_64.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: Build macOS arm64 App
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install build tools
+        run: |
+          brew install cmake ninja bison
+          python3 -m venv "$PWD/build-macos-tools"
+          "$PWD/build-macos-tools/bin/pip" install --only-binary=:all: pillow==13.0.0
+          echo "$PWD/build-macos-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Identify native toolchain
+        id: toolchain
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          BISON_BIN="$(brew --prefix bison)/bin/bison"
+          "${BISON_BIN}" --version | head -n 1
+          ID=$({ xcodebuild -version; cmake --version; ninja --version; "${BISON_BIN}" --version; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache macOS native dependencies and downloads
+        id: macos-deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            build-macos-deps/stage
+            build-macos-deps/*-prefix/src/*.tar.*
+          key: macos-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('cmake/macos/deps/CMakeLists.txt', 'cmake/macos/deps/patch-sdl-audio.py', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            macos-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-
+            macos-deps-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build macOS engines and native app
+        env:
+          ALICEHUB_MAC_REBUILD_DEPS: ${{ steps.macos-deps-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          export ALICEHUB_MAC_ARCH=arm64
+          export PYTHON="$PWD/build-macos-tools/bin/python"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          bash cmake/macos/build.sh
+          xcodebuild -project macos/AliceHub.xcodeproj \
+            -scheme AliceHub \
+            -configuration Release \
+            -derivedDataPath build-macos-native.noindex \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            ALICEHUB_GIT_COMMIT="${GITHUB_SHA}" \
+            MARKETING_VERSION="${SHORT_SHA}" \
+            CURRENT_PROJECT_VERSION="$((100 + GITHUB_RUN_NUMBER))" \
+            build
+
+      - name: Verify app bundle, architecture, and dynamic dependencies
+        run: |
+          set -euo pipefail
+          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
+          codesign --verify --deep --strict "$APP"
+          for binary in AliceHub system3 xsystem35 xsystem4; do
+            lipo "$APP/Contents/MacOS/$binary" -verify_arch arm64
+            ARCHS_OUT=$(lipo -archs "$APP/Contents/MacOS/$binary")
+            if [ "$ARCHS_OUT" != "arm64" ]; then
+              echo "::error::Expected single arm64 slice in ${binary}, got: ${ARCHS_OUT}"
+              exit 1
+            fi
+            python3 macos/Scripts/check-system-libraries.py "$APP/Contents/MacOS/$binary"
+            BAD_DEPS=$(otool -L "$APP/Contents/MacOS/$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)
+            if [ -n "$BAD_DEPS" ]; then
+              echo "::error::Unexpected non-system dynamic library dependency in ${binary}:"
+              printf '%s\n' "$BAD_DEPS"
+              exit 1
+            fi
+          done
+          "$APP/Contents/MacOS/xsystem4" --version
+          "$APP/Contents/MacOS/system3" -version
+
+      - name: Run macOS native tests
+        run: |
+          set -euo pipefail
+          bash macos/Tests/run.sh
+          bash macos/Tests/run-queue.sh
+          xcrun swiftc ios/App/HubLanguage.swift macos/App/MacLocalization.swift macos/App/MacGameSessions.swift macos/App/MacGameBundle.swift macos/Tests/SessionChecks.swift -o build-macos-native.noindex/checks/SessionChecks
+          ./build-macos-native.noindex/checks/SessionChecks
+          xcrun swiftc macos/App/MacFileExport.swift macos/Tests/ExportChecks.swift -o build-macos-native.noindex/checks/ExportChecks
+          ./build-macos-native.noindex/checks/ExportChecks
+          python3 macos/Tests/test_adapters.py
+          python3 macos/Tests/test_modifier_ipc.py
+          xcrun swiftc macos/App/MacPreferences.swift macos/Tests/PreferencesChecks.swift -o build-macos-native.noindex/checks/PreferencesChecks
+          ./build-macos-native.noindex/checks/PreferencesChecks
+
+      - name: Package macOS ZIP
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "AliceHub-${SHORT_SHA}-macos-arm64.zip"
+
+      - name: Upload macOS App
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-macos-arm64
+          path: AliceHub-*-macos-arm64.zip
+          if-no-files-found: error
+
+  macos-intel:
+    name: Build macOS x86_64 (Intel) App
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      ALICEHUB_MAC_ARCH: 'x86_64'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install build tools
+        run: |
+          brew install cmake ninja nasm bison
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          python3 -m venv "$PWD/build-macos-tools"
+          "$PWD/build-macos-tools/bin/pip" install --only-binary=:all: pillow==13.0.0
+          echo "$PWD/build-macos-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Identify native toolchain
+        id: toolchain
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          nasm -v
+          BISON_BIN="$(brew --prefix bison)/bin/bison"
+          "${BISON_BIN}" --version | head -n 1
+          ID=$({ xcodebuild -version; cmake --version; ninja --version; nasm -v; "${BISON_BIN}" --version; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache macOS Intel dependencies and downloads
+        id: macos-deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            build-macos-deps/stage
+            build-macos-deps/*-prefix/src/*.tar.*
+          key: macos-deps-v1-${{ runner.os }}-x86_64-${{ steps.toolchain.outputs.id }}-${{ hashFiles('cmake/macos/deps/CMakeLists.txt', 'cmake/macos/deps/patch-sdl-audio.py', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            macos-deps-v1-${{ runner.os }}-x86_64-${{ steps.toolchain.outputs.id }}-
+            macos-deps-v1-${{ runner.os }}-x86_64-
+
+      - name: Build macOS Intel engines and native app
+        env:
+          ALICEHUB_MAC_REBUILD_DEPS: ${{ steps.macos-deps-cache.outputs.cache-hit != 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          export PYTHON="$PWD/build-macos-tools/bin/python"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          bash cmake/macos/build.sh
+          xcodebuild -project macos/AliceHub.xcodeproj \
+            -scheme AliceHub \
+            -configuration Release \
+            -derivedDataPath build-macos-native.noindex \
+            ARCHS=x86_64 \
+            ONLY_ACTIVE_ARCH=NO \
+            ALICEHUB_GIT_COMMIT="${GITHUB_SHA}" \
+            MARKETING_VERSION="${SHORT_SHA}" \
+            CURRENT_PROJECT_VERSION="$((100 + GITHUB_RUN_NUMBER))" \
+            build
+
+      - name: Verify app bundle, architecture, and dynamic dependencies
+        run: |
+          set -euo pipefail
+          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
+          codesign --verify --deep --strict "$APP"
+          for binary in AliceHub system3 xsystem35 xsystem4; do
+            lipo "$APP/Contents/MacOS/$binary" -verify_arch x86_64
+            ARCHS_OUT=$(lipo -archs "$APP/Contents/MacOS/$binary")
+            if [ "$ARCHS_OUT" != "x86_64" ]; then
+              echo "::error::Expected single x86_64 slice in ${binary}, got: ${ARCHS_OUT}"
+              exit 1
+            fi
+            python3 macos/Scripts/check-system-libraries.py "$APP/Contents/MacOS/$binary"
+            BAD_DEPS=$(otool -L "$APP/Contents/MacOS/$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)
+            if [ -n "$BAD_DEPS" ]; then
+              echo "::error::Unexpected non-system dynamic library dependency in ${binary}:"
+              printf '%s\n' "$BAD_DEPS"
+              exit 1
+            fi
+          done
+          "$APP/Contents/MacOS/xsystem4" --version
+          "$APP/Contents/MacOS/system3" -version
+
+      - name: Run macOS Intel native tests
+        run: |
+          set -euo pipefail
+          bash macos/Tests/run.sh
+          bash macos/Tests/run-queue.sh
+          xcrun swiftc -target x86_64-apple-macos13.0 ios/App/HubLanguage.swift macos/App/MacLocalization.swift macos/App/MacGameSessions.swift macos/App/MacGameBundle.swift macos/Tests/SessionChecks.swift -o build-macos-native.noindex/checks/SessionChecks
+          ./build-macos-native.noindex/checks/SessionChecks
+          xcrun swiftc -target x86_64-apple-macos13.0 macos/App/MacFileExport.swift macos/Tests/ExportChecks.swift -o build-macos-native.noindex/checks/ExportChecks
+          ./build-macos-native.noindex/checks/ExportChecks
+          python3 macos/Tests/test_adapters.py
+          python3 macos/Tests/test_modifier_ipc.py
+          xcrun swiftc -target x86_64-apple-macos13.0 macos/App/MacPreferences.swift macos/Tests/PreferencesChecks.swift -o build-macos-native.noindex/checks/PreferencesChecks
+          ./build-macos-native.noindex/checks/PreferencesChecks
+
+      - name: Package macOS Intel ZIP
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "AliceHub-${SHORT_SHA}-macos-x86_64.zip"
+
+      - name: Upload macOS Intel App
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-macos-x86_64
+          path: AliceHub-*-macos-x86_64.zip
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows x64 Installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: UCRT64
+          update: true
+          cache: true
+          install: >-
+            git
+            flex
+            bison
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pillow
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-SDL2_mixer
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-libsndfile
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-cglm
+            mingw-w64-ucrt-x86_64-glew
+
+      - name: Setup .NET 8 SDK for WinUI 3
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.nuget/packages
+          key: windows-nuget-v1-${{ runner.os }}-${{ hashFiles('windows/**/*.csproj') }}
+          restore-keys: |
+            windows-nuget-v1-${{ runner.os }}-
+
+      - name: Cache Windows sync transport dependencies
+        uses: actions/cache@v5
+        with:
+          path: build-windows/sync-stage
+          key: windows-sync-deps-v1-${{ runner.os }}-${{ hashFiles('cmake/windows/CMakeLists.txt', 'cmake/windows/patch-*.cmake') }}
+          restore-keys: |
+            windows-sync-deps-v1-${{ runner.os }}-
+
+      - name: Configure and Build Windows x64 Engines
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ -z "${SHORT_SHA}" ]; then
+            SHORT_SHA=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
+          fi
+          # Version = plain short commit hash (no "main-" / ref prefix): it is what the updaters,
+          # F-Droid versionName and the release tag all use.
+          APP_VER="${SHORT_SHA}"
+          cmake -G Ninja -S cmake/windows -B build-windows \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DALICEHUB_BUILD_SDL_HUB=OFF \
+            -DPython3_EXECUTABLE="$(cygpath -m "$(command -v python3)")" \
+            -DALICEHUB_APP_VERSION="${APP_VER}"
+          cmake --build build-windows --parallel
+        env:
+          REF_NAME: ${{ github.ref_name }}
+
+      - name: Build WinUI 3 Launcher (Self-Contained Unpackaged x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headSha = (git rev-parse HEAD).Trim()
+          dotnet publish windows/AliceHub.WinUI/AliceHub.WinUI.csproj `
+            -c Release `
+            -r win-x64 `
+            -p:Platform=x64 `
+            -p:AliceHubGitCommit=$headSha `
+            -o build-windows/winui-publish
+
+      - name: Stage Windows installer files and verify DLLs
+        run: |
+          set -euo pipefail
+          chmod +x cmake/windows/package-portable.sh
+          ./cmake/windows/package-portable.sh \
+            build-windows \
+            - \
+            build-windows/portable-stage \
+            build-windows/winui-publish
+
+      - name: Smoke Test Windows Binaries (WinUI 3 + Engines)
+        run: |
+          set -euo pipefail
+          STAGE="build-windows/portable-stage/AliceHub"
+          "${STAGE}/AliceHub.exe" --version
+          "${STAGE}/engines/xsystem4.exe" --version
+          "${STAGE}/engines/xsystem35.exe" -version
+
+      - name: Verify WinUI 3 File Ops, Junctions, >2GiB Import, and Update Metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headSha = (git rev-parse HEAD).Trim()
+          $testRoot = Join-Path (Get-Location) "build-windows\winui-ops-test"
+          if (Test-Path $testRoot) { Remove-Item -Recurse -Force $testRoot }
+          New-Item -ItemType Directory -Path $testRoot | Out-Null
+          $winuiDll = Join-Path (Get-Location) "build-windows\portable-stage\AliceHub\AliceHub.dll"
+          dotnet run --project windows/AliceHub.Tests/AliceHub.Tests.csproj -c Release -- $testRoot $headSha $winuiDll
+          Remove-Item -Recurse -Force $testRoot
+
+      - name: Verify C Engine/Compat File Ops, Junctions, >2GiB Import, and Update Metadata
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          cmake --build build-windows --target test_windows_ops --parallel
+          TEST_ROOT="${PWD}/build-windows/win-ops-test"
+          rm -rf "${TEST_ROOT}"
+          mkdir -p "${TEST_ROOT}"
+          TEST_ZIP="${TEST_ROOT}/bundle.zip"
+          python3 - "${TEST_ZIP}" << 'PY'
+          import sys, zipfile
+          ain_bytes = bytes([0x56, 0x45, 0x52, 0x53, 0x0A, 0x00, 0x1A, 0x0A, 0x0D, 0x0A, 0x0A, 0xFF])
+          ini_bytes = b"GameName = WinTest\nCodeName = test.ain\n"
+          with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("test.ain", ain_bytes)
+              zf.writestr("AliceStart.ini", ini_bytes)
+          PY
+
+          ./build-windows/test_windows_ops.exe "$(cygpath -m "${TEST_ROOT}")" "$(cygpath -m "${TEST_ZIP}")" "${HEAD_SHA}"
+          rm -rf "${TEST_ROOT}"
+
+      - name: Build and test Windows x64 installer
+        shell: pwsh
+        run: |
+          $stage = "build-windows/portable-stage/AliceHub/engines/share"
+          foreach ($path in 'system3/fonts/MTLc3m.ttf', 'xsystem35/fonts/mincho.ttf', 'alicehub/xsystem4/fonts/HanaMinA.ttf', 'alicehub/xsystem35/soundfonts/TimGM6mb.sf2') {
+            if (Test-Path "$stage/$path") { throw "Redundant asset in installer input: $path" }
+          }
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+          }
+          $buildId = $env:GITHUB_SHA.Substring(0, 7)
+          & $compiler /Qp "/DBuildId=$buildId" cmake\windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
+          ./cmake/windows/test-setup.ps1 -Installer "$PWD\AliceHub-$buildId-windows-x86_64-setup.exe"
+
+      - name: Upload Windows x64 installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-windows-x86_64-setup
+          path: AliceHub-*-windows-x86_64-setup.exe
+          compression-level: 0
+          if-no-files-found: error
+
+  # Path filter for the KDE desktop client ("Linux" version): linux-test / linux-flatpak only run when the
+  # client, the shared C core, the engine POSIX glue or this workflow change, and always for release tags and
+  # manual runs. A cancelled push can contain Linux changes missing from the
+  # latest push, so compare against the last successful build of this branch.
+  changes:
+    name: Detect Linux desktop changes
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      # If the baseline is unavailable, include Linux for safety.
+      linux: ${{ steps.filter.outputs.linux || 'true' }}
+    steps:
+      - name: Find the last successful branch build
+        id: baseline
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if sha=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs" \
+              -f branch="$GITHUB_REF_NAME" -f event=push -f status=success -F per_page=1 \
+              --jq '.workflow_runs[0].head_sha // empty') &&
+              [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != "$GITHUB_SHA" ]]; then
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No usable baseline found. Running both Linux jobs."
+          fi
+      - uses: actions/checkout@v5
+        if: steps.baseline.outputs.sha != ''
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        id: filter
+        if: github.event_name == 'pull_request' || steps.baseline.outputs.sha != ''
+        with:
+          base: ${{ steps.baseline.outputs.sha }}
+          filters: |
+            linux:
+              - 'linux-desktop/**'
+              - 'cmake/sync/**'
+              - 'cmake/switch/hub/**'
+              - 'cmake/switch/generate_artwork.py'
+              - 'xsystem4/subprojects/libsys4/**'
+              - 'xsystem4/src/savedata.c'
+              - 'xsystem4/src/modifier.c'
+              - 'cmake/linux/**'
+              - 'cmake/windows/game_translation.h'
+              - 'project/app/src/main/res/drawable-nodpi/**'
+              - '.github/workflows/build.yml'
+
+  # ===== Linux (KDE desktop client): see linux-desktop/DESIGN.md =====
+  linux-test:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    name: "Build + test (KDE SDK 6.11, Qt 6.11 / KF6 6.32)"
+    runs-on: ubuntu-latest
+    # Built and tested inside the org.kde.Sdk//6.11 Flatpak SDK, i.e. against the very Qt / KF6 the shipped
+    # Flatpak uses (see linux-desktop/tools/flatpak-build-test.sh). Ubuntu runners only have Qt 6.4 / no KF6.
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.11
+      options: --privileged
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Add Flathub
+        run: flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Cache Flatpak KDE SDK deps
+        uses: actions/cache@v5
+        with:
+          path: |
+            .cache/fb-deps
+            .cache/fb-deps-state/*
+            !.cache/fb-deps-state/build
+          key: flatpak-test-deps-kde611-v1-${{ hashFiles('linux-desktop/packaging/org.alicehub.AliceHub.yml') }}
+          restore-keys: |
+            flatpak-test-deps-kde611-v1-
+
+      - name: Build + ctest in the KDE SDK (unit tests, page/view tests, sample-data UI run)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE/.cache"
+          # Skip --install-deps-from=flathub when the container image already ships org.kde.Sdk/Platform 6.11:
+          # updating preinstalled Flatpak runtimes in /var/lib/flatpak over Docker overlayfs fails with EXDEV.
+          FB_DEPS_ARGS="--install-deps-from=flathub"
+          if flatpak info org.kde.Sdk//6.11 >/dev/null 2>&1 && flatpak info org.kde.Platform//6.11 >/dev/null 2>&1; then
+            FB_DEPS_ARGS=""
+          fi
+          FB_ARGS="$FB_DEPS_ARGS" linux-desktop/tools/flatpak-build-test.sh "$GITHUB_WORKSPACE/.cache/fb-deps" "$GITHUB_WORKSPACE/build-desktop"
+
+      - name: Validate desktop file and AppStream metadata
+        run: |
+          flatpak build --filesystem="$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.cache/fb-deps" sh -c \
+            'cd "$1" && desktop-file-validate linux-desktop/data/org.alicehub.AliceHub.desktop &&
+             appstreamcli validate --no-net --explain linux-desktop/data/org.alicehub.AliceHub.metainfo.xml' _ "$GITHUB_WORKSPACE"
+
+      - name: Validate Flatpak manifest
+        run: |
+          flatpak-builder --show-manifest linux-desktop/packaging/org.alicehub.AliceHub.yml | python3 -c "
+          import json, sys
+          m = json.load(sys.stdin)
+          assert (m.get('app-id') or m.get('id')) == 'org.alicehub.AliceHub'
+          assert m['runtime'] == 'org.kde.Platform' and m['runtime-version'] == '6.11', m['runtime-version']
+          assert [x['name'] for x in m['modules']] == ['libsecret', 'qtkeychain', 'libsmb2', 'libnfs', 'libssh2', 'alicehub-engines', 'alicehub-linux']
+          print('manifest ok')"
+
+      - name: Collect screenshots (every page, sub-page and dialog; produced by ctest ui_screenshots_all)
+        if: always()
+        run: |
+          mkdir -p shots
+          cp -a build-desktop/tests/screenshots/. shots/ 2>/dev/null || true
+          cp build-desktop/tests/ui-*.png shots/ 2>/dev/null || true
+          ls shots
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-desktop-screenshots
+          path: shots/
+          if-no-files-found: ignore
+
+  # The "Linux" release package: the KDE client + engines as a Flatpak bundle
+  # (AliceHub-<sha>-linux-x86_64.flatpak). The SDL / gamepad AppImage is the separate
+  # "Steam Deck" build in build.yml.
+  linux-flatpak:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    name: Build Linux Flatpak (KDE 6.11 runtime)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.11
+      options: --privileged
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Cache flatpak-builder state
+        uses: actions/cache@v5
+        with:
+          path: |
+            /tmp/fb-state/*
+            !/tmp/fb-state/build
+          key: flatpak-kde611-v2-${{ hashFiles('linux-desktop/packaging/org.alicehub.AliceHub.yml') }}-${{ hashFiles('cmake/linux/**', 'cmake/system3/**', 'cmake/sdl_upscaler.*', 'cmake/sdl_png_save.h', 'cmake/Licenses.cmake', 'xsystem4/CMakeLists.txt', 'xsystem4/src/**', 'xsystem4/include/**', 'xsystem4/subprojects/libsys4/**', 'xsystem35/CMakeLists.txt', 'xsystem35/src/**', 'xsystem35/modules/**') }}
+          restore-keys: |
+            flatpak-kde611-v2-${{ hashFiles('linux-desktop/packaging/org.alicehub.AliceHub.yml') }}-
+            flatpak-kde611-v2-
+
+      - name: Build Flatpak
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          trap 'rm -f linux-desktop/GIT_COMMIT' EXIT
+          printf '%s\n' "$GITHUB_SHA" > linux-desktop/GIT_COMMIT
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          FB_DEPS_ARGS="--install-deps-from=flathub"
+          if flatpak info org.kde.Sdk//6.11 >/dev/null 2>&1 && flatpak info org.kde.Platform//6.11 >/dev/null 2>&1; then
+            FB_DEPS_ARGS=""
+          fi
+          flatpak-builder --force-clean --disable-rofiles-fuse $FB_DEPS_ARGS \
+            --state-dir=/tmp/fb-state --repo=/tmp/fb-repo /tmp/fb-build \
+            linux-desktop/packaging/org.alicehub.AliceHub.yml
+
+      - name: Smoke test inside the runtime
+        run: |
+          flatpak build --filesystem="$GITHUB_WORKSPACE" --env=QT_QPA_PLATFORM=offscreen /tmp/fb-build sh -c \
+            'test -x /app/lib/alicehub/xsystem4 && test -x /app/lib/alicehub/xsystem35 && test -x /app/lib/alicehub/system3 &&
+             alicehub-linux --screenshot "$GITHUB_WORKSPACE/flatpak-smoke.png" --screenshot-delay 2500 &&
+             test -s "$GITHUB_WORKSPACE/flatpak-smoke.png"'
+
+      - name: Bundle
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            /tmp/fb-repo "AliceHub-${SHORT_SHA}-linux-x86_64.flatpak" org.alicehub.AliceHub
+          ls -la AliceHub-*-linux-x86_64.flatpak
+
+      - name: Upload Linux Flatpak
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-linux-x86_64
+          path: AliceHub-*-linux-x86_64.flatpak
+          if-no-files-found: error
+
+  wasm:
+    name: Build WebAssembly (WASM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      EMSDK_VERSION: '7.0.5'
+      EMSDK_COMMIT: '7f4280111b8477703938110161e480c85229f710'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          fi
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y ninja-build flex bison fonts-noto-cjk && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+
+      - name: Cache Emscripten SDK
+        id: emsdk-cache
+        uses: actions/cache@v5
+        with:
+          path: .cache/emsdk
+          key: emsdk-${{ env.EMSDK_VERSION }}-${{ env.EMSDK_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Set up Emscripten SDK
+        run: |
+          if [ ! -x ".cache/emsdk/upstream/emscripten/emcc" ]; then
+            rm -rf .cache/emsdk
+            git init .cache/emsdk
+            git -C .cache/emsdk remote add origin https://github.com/emscripten-core/emsdk.git
+            git -C .cache/emsdk fetch --depth 1 origin "${EMSDK_COMMIT}"
+            git -C .cache/emsdk checkout --detach FETCH_HEAD
+            (cd .cache/emsdk && ./emsdk install "${EMSDK_VERSION}" && ./emsdk activate "${EMSDK_VERSION}")
+          fi
+          echo "EMSDK=${GITHUB_WORKSPACE}/.cache/emsdk" >> "$GITHUB_ENV"
+          echo "${GITHUB_WORKSPACE}/.cache/emsdk" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/.cache/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+
+      - name: Cache WASM native dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            build-wasm-deps/stage
+          key: wasm-deps-v1-emsdk-${{ env.EMSDK_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/wasm/deps/CMakeLists.txt', 'cmake/wasm/build-deps.sh', 'cmake/patch-libsndfile-opus.cmake') }}
+          restore-keys: |
+            wasm-deps-v1-emsdk-${{ env.EMSDK_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run WASM unit tests (HLL dispatcher & web player)
+        run: |
+          python3 scripts/generate_web_catalog.py --check
+          PYTHONPATH=xsystem4/test/native python3 -B -m unittest test_wasm_hll_sigs -v
+          node --test web/tests/*.test.mjs
+
+      - name: Build all 3 WASM engines & package Web distribution
+        run: |
+          source "${GITHUB_WORKSPACE}/.cache/emsdk/emsdk_env.sh"
+          emcc --version
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          ALICEHUB_SHORT_SHA="${SHORT_SHA}" \
+            WASM_DEPS_DIR="${GITHUB_WORKSPACE}/build-wasm-deps" \
+            WASM_BUILD_DIR="${GITHUB_WORKSPACE}/build-wasm" \
+            WASM_DIST_DIR="${GITHUB_WORKSPACE}/dist-web" \
+            WASM_PACKAGE_OUT="${GITHUB_WORKSPACE}/AliceHub-${SHORT_SHA}-web-wasm.zip" \
+            bash cmake/wasm/build.sh --package --jobs "$(nproc)"
+
+      - name: Validate compiled WebAssembly binaries and package
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+          for (const eng of ["xsystem4", "xsystem35", "system3"]) {
+            const wasmPath = `dist-web/engines/${eng}.wasm`;
+            const jsPath = `dist-web/engines/${eng}.js`;
+            if (!fs.existsSync(wasmPath) || !fs.existsSync(jsPath)) {
+              throw new Error(`Missing WASM engine output: ${eng}`);
+            }
+            const bytes = fs.readFileSync(wasmPath);
+            if (!WebAssembly.validate(bytes)) {
+              throw new Error(`WebAssembly.validate failed for ${wasmPath}`);
+            }
+            console.log(`${eng}: wasm=${(bytes.length / 1048576).toFixed(2)} MiB (valid)`);
+          }
+          for (const font of ["MTLc3m.ttf", "NotoSansCJK-Regular.ttc"]) {
+            const fontPath = `dist-web/assets/fonts/${font}`;
+            if (!fs.existsSync(fontPath) || fs.statSync(fontPath).size === 0) {
+              throw new Error(`Missing required WASM font asset: ${fontPath}`);
+            }
+          }
+          '
+          ls -lh AliceHub-*-web-wasm.zip
+
+      - name: Upload WebAssembly package
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-web-wasm
+          path: AliceHub-*-web-wasm.zip
+          if-no-files-found: error
+
+  harmonyos:
+    name: Build unsigned HarmonyOS NEXT HAP
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      OHOS_CMDTOOLS_VERSION: '6.0.1.251'
+      OHOS_CMDTOOLS_COMMIT: '9fddf73bec2217cb16aee23a4179100f2f055bfa'
+      OHOS_CMDTOOLS_URL: 'https://huggingface.co/csukuangfj/harmonyos-commandline-tools/resolve/9fddf73bec2217cb16aee23a4179100f2f055bfa/commandline-tools-linux-x64-6.0.1.251.zip'
+      OHOS_CMDTOOLS_SHA256: 'e971348eabe959b41b1d07fae037b3cc53ab2c0a8306f0895357dd45f98ad421'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install host build dependencies
+        run: |
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          fi
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+              libgl1 ninja-build bison flex autoconf automake libtool pkg-config unzip && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+
+      - name: Cache HarmonyOS Command Line Tools
+        uses: actions/cache@v5
+        with:
+          path: .cache/ohos-cmdtools
+          key: ohos-cmdtools-linux-x64-${{ env.OHOS_CMDTOOLS_VERSION }}-${{ env.OHOS_CMDTOOLS_SHA256 }}
+
+      - name: Set up HarmonyOS Command Line Tools
+        run: |
+          set -euo pipefail
+          CMD_ROOT=$(find "${GITHUB_WORKSPACE}/.cache/ohos-cmdtools" -maxdepth 3 -name hvigorw -type f -printf '%h\n' 2>/dev/null | head -n 1 | xargs -r dirname || true)
+          if [ -z "${CMD_ROOT}" ] || [ ! -f "${CMD_ROOT}/bin/hvigorw" ]; then
+            rm -rf "${GITHUB_WORKSPACE}/.cache/ohos-cmdtools"
+            mkdir -p "${GITHUB_WORKSPACE}/.cache/ohos-cmdtools"
+            CLT_ZIP="${GITHUB_WORKSPACE}/.cache/ohos-cmdtools/commandline-tools.zip"
+            curl -fSL --retry 3 --retry-delay 5 \
+              "${OHOS_CMDTOOLS_URL}" \
+              -o "${CLT_ZIP}"
+            if ! echo "${OHOS_CMDTOOLS_SHA256}  ${CLT_ZIP}" | sha256sum -c -; then
+              rm -f "${CLT_ZIP}"
+              echo "::error::SHA-256 verification failed for HarmonyOS Command Line Tools"
+              exit 1
+            fi
+            unzip -q -o "${CLT_ZIP}" \
+              -d "${GITHUB_WORKSPACE}/.cache/ohos-cmdtools"
+            rm -f "${CLT_ZIP}"
+            CMD_ROOT=$(find "${GITHUB_WORKSPACE}/.cache/ohos-cmdtools" -maxdepth 3 -name hvigorw -type f -printf '%h\n' | head -n 1 | xargs -r dirname)
+          fi
+          if [ -z "${CMD_ROOT}" ] || [ ! -f "${CMD_ROOT}/bin/hvigorw" ]; then
+            echo "::error::Failed to locate hvigorw inside HarmonyOS Command Line Tools"
+            exit 1
+          fi
+          chmod +x "${CMD_ROOT}/bin/"* 2>/dev/null || true
+          echo "COMMANDLINE_TOOLS=${CMD_ROOT}" >> "$GITHUB_ENV"
+          echo "OHOS_CLT_HOME=${CMD_ROOT}" >> "$GITHUB_ENV"
+          echo "DEVECO_SDK_HOME=${CMD_ROOT}/sdk" >> "$GITHUB_ENV"
+          echo "OHOS_SDK_HOME=${CMD_ROOT}/sdk/default/openharmony" >> "$GITHUB_ENV"
+          echo "OHOS_NATIVE_HOME=${CMD_ROOT}/sdk/default/openharmony/native" >> "$GITHUB_ENV"
+          echo "OHOS_NDK_HOME=${CMD_ROOT}/sdk/default/openharmony/native" >> "$GITHUB_ENV"
+          if [ -d "${CMD_ROOT}/tool/node/bin" ]; then
+            echo "NODE_HOME=${CMD_ROOT}/tool/node" >> "$GITHUB_ENV"
+            echo "${CMD_ROOT}/tool/node/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "${CMD_ROOT}/jbr/bin" ]; then
+            echo "JAVA_HOME=${CMD_ROOT}/jbr" >> "$GITHUB_ENV"
+            echo "${CMD_ROOT}/jbr/bin" >> "$GITHUB_PATH"
+          fi
+          echo "${CMD_ROOT}/bin" >> "$GITHUB_PATH"
+          if [ -d "${CMD_ROOT}/sdk/default/openharmony/native/build-tools/cmake/bin" ]; then
+            echo "${CMD_ROOT}/sdk/default/openharmony/native/build-tools/cmake/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Cache Hvigor
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.hvigor
+            ~/.ohpm
+          key: ohos-hvigor-v1-${{ runner.os }}-${{ hashFiles('ohos/hvigor/**', 'ohos/oh-package.json5', 'ohos/entry/oh-package.json5', 'ohos/build-profile.json5') }}
+          restore-keys: |
+            ohos-hvigor-v1-${{ runner.os }}-
+
+      - name: Cache HarmonyOS native dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/ohos-arm64-v8a/*
+            build/ohos-arm64-v8a/.ninja_log
+            build/ohos-arm64-v8a/.ninja_deps
+            !build/ohos-arm64-v8a/xsystem4-prefix
+            !build/ohos-arm64-v8a/xsystem35-prefix
+            !build/ohos-arm64-v8a/system3-prefix
+            !build/ohos-arm64-v8a/alicehub_ohos-prefix
+          key: ohos-native-v1-${{ runner.os }}-${{ env.OHOS_CMDTOOLS_VERSION }}-${{ hashFiles('ohos/CMakeLists.txt', 'ohos/build-native.sh', 'ohos/*.cmake', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            ohos-native-v1-${{ runner.os }}-${{ env.OHOS_CMDTOOLS_VERSION }}-
+
+      - name: Sync HarmonyOS catalog and run unit tests
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          python3 scripts/generate_ohos_catalog.py --sync --commit "${SHORT_SHA}"
+          python3 scripts/generate_ohos_catalog.py --check
+          python3 -B -m unittest xsystem4/test/native/test_ohos_port.py -v
+
+      - name: Build HarmonyOS native libraries
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' ./ohos/build-native.sh
+          chmod +x ./ohos/build-native.sh
+          ./ohos/build-native.sh
+
+      - name: Build unsigned HarmonyOS HAP
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          run_num = int(os.environ.get("RUN_NUMBER", "1") or "1")
+          app_path = Path("ohos/AppScope/app.json5")
+          doc = json.loads(app_path.read_text(encoding="utf-8"))
+          doc["app"]["versionCode"] = 1000000 + run_num
+          doc["app"]["versionName"] = f"1.0.{run_num}"
+          app_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          (
+            cd ohos
+            if command -v ohpm >/dev/null 2>&1; then
+              ohpm install --all
+            fi
+            hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+          )
+          HAP_SRC="ohos/entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -f "${HAP_SRC}"
+          cp "${HAP_SRC}" "AliceHub-${SHORT_SHA}-ohos-unsigned.hap"
+          ls -lh "AliceHub-${SHORT_SHA}-ohos-unsigned.hap"
+
+      - name: Upload unsigned HarmonyOS HAP
+        uses: actions/upload-artifact@v6
+        with:
+          name: AliceHub-ohos-unsigned
+          path: AliceHub-*-ohos-unsigned.hap
+          if-no-files-found: error
+
+  # ===== Release: GitHub Release -> self-hosted stores -> website (see RELEASING.md) =====
+  # Runs only when cutting a release:
+  #   gh workflow run build.yml --ref main -f release=true     (or push a 7-character commit-SHA tag)
+  # Releases are tagged with the 7-character commit SHA (e.g. 5690699): every client's updater requires
+  # a SHA tag and compares it with its own commit. Pull requests and ordinary pushes skip this job.
+  # Releases/tags created with GITHUB_TOKEN do not trigger other workflows, so the store sync
+  # (update-stores.yml, via workflow_call) and the website deploy (pages.yml, via workflow_dispatch)
+  # are wired up explicitly below.
+  release:
+    name: Publish GitHub Release
+    needs: [android, switch, psvita, ios, harmonyos, steamdeck, macos, macos-intel, windows, linux-test, linux-flatpak, wasm]
+    if: >-
+      always() && !cancelled() &&
+      ((github.event_name == 'workflow_dispatch' && inputs.release) ||
+       (github.event_name == 'push' && github.ref_type == 'tag'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: alicehub-release
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Require every platform job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          for name, info in needs.items():
+              print(f"{name}: {info['result']}")
+          bad = {n: i["result"] for n, i in needs.items() if i["result"] != "success"}
+          if bad:
+              sys.exit(f"::error::not releasing, these jobs did not succeed: {bad}")
+          PY
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag (7-character commit SHA)
+        id: tag
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA:0:7}"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the commit's 7-character SHA ($TAG)"
+            exit 1
+          fi
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::releases are cut from main: $GITHUB_SHA is not on origin/main"
+            exit 1
+          fi
+          if EXISTING=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") && [ "$EXISTING" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $TAG already exists on a different commit ($EXISTING)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG ($GITHUB_SHA)"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: AliceHub-*
+          path: artifacts
+
+      - name: Stage release assets (existing names) + SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python3 scripts/release_assets.py --artifacts artifacts --tag "$TAG" --out release-assets
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Generate release notes (previous format)
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          NOTES_OVERRIDE: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local attempt=1 max=4 delay=3
+            while true; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -ge "$max" ]; then return 1; fi
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          PREV=""
+          TAGS=$(retry gh release list --exclude-drafts --limit 10 --json tagName --jq '.[].tagName')
+          for t in $TAGS; do
+            if [ "$t" != "$TAG" ] && git rev-parse -q --verify "refs/tags/$t^{commit}" >/dev/null; then PREV="$t"; break; fi
+          done
+          echo "Previous release: ${PREV:-none}"
+          python3 scripts/release_notes.py --tag "$TAG" --prev-tag "$PREV" --head "$GITHUB_SHA" \
+            --assets-dir release-assets --changes="$NOTES_OVERRIDE" --out release-notes.md
+
+      - name: Create or update the GitHub Release (draft until all assets are uploaded)
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local attempt=1 max=4 delay=3
+            while true; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -ge "$max" ]; then return 1; fi
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          VIEW_ERR=$(mktemp)
+          EXISTS=0
+          if retry gh release view "$TAG" --json tagName >/dev/null 2>"$VIEW_ERR"; then
+            EXISTS=1
+          elif ! grep -qi "release not found" "$VIEW_ERR"; then
+            cat "$VIEW_ERR" >&2
+            rm -f "$VIEW_ERR"
+            exit 1
+          fi
+          rm -f "$VIEW_ERR"
+          if [ "$EXISTS" -eq 1 ]; then
+            echo "Release $TAG exists: updating assets and notes"
+            retry gh release edit "$TAG" --title "AliceHub $TAG" --notes-file release-notes.md
+          else
+            retry gh release create "$TAG" --draft --target "$GITHUB_SHA" \
+              --title "AliceHub $TAG" --notes-file release-notes.md
+          fi
+          for asset in release-assets/*; do
+            [ -f "$asset" ] || continue
+            echo "Uploading $asset..."
+            retry gh release upload "$TAG" "$asset" --clobber
+          done
+          retry gh release edit "$TAG" --draft=false --latest
+
+      - name: Verify the published release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json isDraft,tagName,url,assets > published.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          rel = json.load(open("published.json"))
+          assert not rel["isDraft"] and rel["tagName"] == os.environ["TAG"], rel["tagName"]
+          remote = {a["name"]: a["size"] for a in rel["assets"]}
+          for p in sorted(Path("release-assets").iterdir()):
+              assert remote.get(p.name) == p.stat().st_size, f"asset missing or wrong size: {p.name}"
+          print("published", rel["url"], f"({len(remote)} assets)")
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(f"Released [{rel['tagName']}]({rel['url']})\n")
+          PY
+
+  # Self-hosted store mirror (store.000.moe: F-Droid, SideStore/AltStore, HBAS, Steam Deck, Linux Flatpak,
+  # macOS, Windows, and the legacy linux/latest.json alias). Idempotent: rebuilds and re-uploads everything.
+  stores:
+    name: Sync self-hosted stores
+    needs: release
+    if: needs.release.result == 'success'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/update-stores.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets: inherit
+
+  # Website (alice.000.moe): the download links / shown version come from the latest GitHub Release at
+  # page load (docs/site.js), so the release itself updates them; this job redeploys docs/ from main
+  # through pages.yml and checks that the site's asset matching finds every platform in the new release.
+  site:
+    name: Deploy website
+    needs: [release, stores]
+    if: always() && !cancelled() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Run pages.yml on main and wait for it
+        run: |
+          set -euo pipefail
+          MAIN_SHA=$(git rev-parse HEAD)
+          DISPATCH_ID="release-${TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          START=$(date -u -d '-5 seconds' +%Y-%m-%dT%H:%M:%SZ)
+          EXISTING_IDS=$(gh run list --workflow pages.yml --branch main --event workflow_dispatch --limit 50 \
+            --json databaseId --jq '[.[].databaseId]')
+          gh workflow run pages.yml --ref main -f release_tag="$TAG" -f dispatch_id="$DISPATCH_ID"
+          RUN_ID=""
+          for _ in $(seq 1 36); do
+            RUNS_JSON=$(gh run list --workflow pages.yml --branch main --event workflow_dispatch --limit 50 \
+              --json databaseId,headSha,displayTitle,status,conclusion,createdAt,event)
+            RUN_ID=$(MAIN_SHA="$MAIN_SHA" DISPATCH_ID="$DISPATCH_ID" START="$START" EXISTING_IDS="$EXISTING_IDS" RUNS_JSON="$RUNS_JSON" python3 - <<'PY'
+          import json, os
+          main_sha = os.environ["MAIN_SHA"]
+          dispatch_id = os.environ["DISPATCH_ID"]
+          start = os.environ["START"]
+          existing = set(json.loads(os.environ["EXISTING_IDS"] or "[]"))
+          runs = json.loads(os.environ["RUNS_JSON"] or "[]")
+          candidates = [
+              r for r in runs
+              if r.get("event") == "workflow_dispatch"
+              and r.get("headSha") == main_sha
+              and r.get("databaseId") not in existing
+              and r.get("conclusion") != "cancelled"
+          ]
+          exact = [r for r in candidates if dispatch_id in (r.get("displayTitle") or "")]
+          chosen = exact or [r for r in candidates if (r.get("createdAt") or "") >= start]
+          if chosen:
+              chosen.sort(key=lambda r: (r.get("createdAt") or "", r.get("databaseId") or 0), reverse=True)
+              print(chosen[0]["databaseId"])
+          PY
+            )
+            [ -n "$RUN_ID" ] && break
+            sleep 5
+          done
+          [ -n "$RUN_ID" ] || { echo "::error::pages.yml run for ${MAIN_SHA} (${DISPATCH_ID}) did not start"; exit 1; }
+          echo "Pages run: $RUN_ID (head_sha=${MAIN_SHA}, dispatch_id=${DISPATCH_ID})"
+          gh run watch "$RUN_ID" --exit-status
+          CONCLUSION=$(gh run view "$RUN_ID" --json conclusion -q .conclusion)
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "::error::pages.yml run ${RUN_ID} finished with conclusion=${CONCLUSION}"
+            exit 1
+          fi
+
+      - name: Verify the website resolves the new release
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if python3 scripts/verify_site.py --tag "$TAG" --repo "$GH_REPO" --live-url https://alice.000.moe/site.js; then exit 0; fi
+            sleep 20
+          done
+          exit 1

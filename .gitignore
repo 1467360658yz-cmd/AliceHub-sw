@@ -1,0 +1,16 @@
+/build/
+/project/keystore.jks
+/project/app/build/
+/project/app/src/main/assets/
+/project/app/src/main/jniLibs/
+/project/local.properties
+.gradle
+.idea
+
+# macOS & PS Vita build outputs
+/build-macos*/
+/build-vita/
+
+# Python bytecode
+__pycache__/
+*.pyc

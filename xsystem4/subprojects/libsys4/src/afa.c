@@ -1,0 +1,715 @@
+/* Copyright (C) 2019 Nunuhara Cabbage <nunuhara@haniwa.technology>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <http://gnu.org/licenses/>.
+ */
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#endif
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#include "little_endian.h"
+#include "system4.h"
+#include "system4/afa.h"
+#include "system4/utfsjis.h"
+#include "system4/archive.h"
+#include "system4/buffer.h"
+#include "system4/file.h"
+#include "system4/hashtable.h"
+#include "system4/string.h"
+#include "system4/zlib.h"
+
+typedef struct string *(*string_conv_fun)(const char*,size_t);
+
+// A file ID can occur more than once. Keep the offset chosen by the
+// original lookup so loading a descriptor never has to resolve its ID again.
+struct afa_descriptor {
+	struct archive_data data;
+	uint32_t off;
+};
+
+static bool afa_exists(struct archive *ar, int no);
+static bool afa_exists_by_name(struct archive *ar, const char *name, int *id_out);
+static bool afa_exists_by_basename(struct archive *ar, const char *name, int *id_out);
+static struct archive_data *afa_get(struct archive *ar, int no);
+static struct archive_data *afa_get_by_name(struct archive *ar, const char *name);
+static struct archive_data *afa_get_by_basename(struct archive *ar, const char *name);
+static unsigned afa_nr_files(struct archive *_ar);
+static bool afa_load_file(struct archive_data *data);
+static struct archive_data *afa_copy_descriptor(struct archive_data *data);
+static void afa_for_each(struct archive *ar, void (*iter)(struct archive_data *data, void *user), void *user);
+static void afa_free_data(struct archive_data *data);
+static void afa_free(struct archive *ar);
+
+struct archive_ops afa_archive_ops = {
+	.exists = afa_exists,
+	.exists_by_name = afa_exists_by_name,
+	.exists_by_basename = afa_exists_by_basename,
+	.get = afa_get,
+	.get_by_name = afa_get_by_name,
+	.get_by_basename = afa_get_by_basename,
+	.nr_files = afa_nr_files,
+	.load_file = afa_load_file,
+	.release_file = NULL,
+	.copy_descriptor = afa_copy_descriptor,
+	.for_each = afa_for_each,
+	.free_data = afa_free_data,
+	.free = afa_free,
+};
+
+static struct afa_entry *afa_get_entry_by_name(struct afa_archive *ar, const char *name)
+{
+	if (!ar->name_index) {
+		ar->name_index = ht_create(ar->nr_files * 3 / 2);
+		for (unsigned i = 0; i < ar->nr_files; i++) {
+			ht_put(ar->name_index, ar->files[i].name->text, &ar->files[i]);
+		}
+	}
+	return ht_get(ar->name_index, name, NULL);
+}
+
+struct afa_entry *afa_lookup_by_basename(struct afa_archive *ar, const char *name)
+{
+	char buf[512];
+	if (!ar->basename_index) {
+		ar->basename_index = ht_create(ar->nr_files * 3 / 2);
+		for (unsigned i = 0; i < ar->nr_files; i++) {
+			char *basename = archive_basename_buf(ar->files[i].name->text, buf, sizeof(buf));
+			ht_put(ar->basename_index, basename, &ar->files[i]);
+			if (basename != buf)
+				free(basename);
+		}
+	}
+
+	char *basename = archive_basename_buf(name, buf, sizeof(buf));
+	struct afa_entry *entry = ht_get(ar->basename_index, basename, NULL);
+	if (basename != buf)
+		free(basename);
+	return entry;
+}
+
+static struct afa_entry *afa_get_entry_by_basename(struct afa_archive *ar, const char *name)
+{
+	return afa_lookup_by_basename(ar, name);
+}
+
+static struct afa_entry *afa_get_entry_by_number(struct afa_archive *ar, int no)
+{
+	if (!ar->has_number || ar->sequential_numbers) {
+		return ((uint32_t)no < ar->nr_files) ? &ar->files[no] : NULL;
+	}
+
+	if (!ar->number_index) {
+		ar->number_index = ht_create(ar->nr_files * 3 / 2);
+		for (unsigned i = 0; i < ar->nr_files; i++) {
+			ht_put_int(ar->number_index, ar->files[i].no, &ar->files[i]);
+		}
+	}
+	return ht_get_int(ar->number_index, no, NULL);
+}
+
+static bool afa_exists(struct archive *_ar, int no)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	return !!afa_get_entry_by_number(ar, no);
+}
+
+static bool afa_exists_by_name(struct archive *_ar, const char *name, int *id_out)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	struct afa_entry *e = afa_get_entry_by_name(ar, name);
+	if (!e)
+		return false;
+	if (id_out)
+		*id_out = e->no;
+	return true;
+}
+
+static bool afa_exists_by_basename(struct archive *_ar, const char *name, int *id_out)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	struct afa_entry *e = afa_get_entry_by_basename(ar, name);
+	if (!e)
+		return false;
+	if (id_out)
+		*id_out = e->no;
+	return true;
+}
+
+static unsigned afa_nr_files(struct archive *_ar)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	return ar->nr_files;
+}
+
+#ifdef __vita__
+// newlib's ftello and pread both use signed 32-bit offsets. Keep stdio for the
+// index at the front, then retain just one reader for the archive's lifetime.
+static bool afa_vita_open(struct afa_archive *ar, const char *file)
+{
+	char *resolved = strchr(file, ':') ? NULL : realpath_utf8(file);
+	const char *path = resolved ? resolved : file;
+	SceIoStat st;
+	bool ok = sceIoGetstat(path, &st) >= 0 && SCE_S_ISREG(st.st_mode) && st.st_size >= 44;
+	if (ok) {
+		ar->file_size = (uint64_t)st.st_size;
+		if (ar->file_size > INT32_MAX) {
+			ar->vita_fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+			ok = ar->vita_fd >= 0;
+		}
+	}
+	free(resolved);
+	return ok;
+}
+
+static bool afa_vita_read_at(int fd, uint64_t offset, void *dst, size_t size)
+{
+	size_t done = 0;
+	while (done < size) {
+		SceSize count = min(size - done, (size_t)INT32_MAX);
+		int n = sceIoPread(fd, (uint8_t *)dst + done, count, (SceOff)(offset + done));
+		if (n <= 0)
+			return false;
+		done += (size_t)n;
+	}
+	return true;
+}
+#endif
+
+static bool afa_load_file(struct archive_data *data)
+{
+	if (data->data)
+		return true;
+
+	struct afa_archive *ar = (struct afa_archive*)data->archive;
+	if (!ar)
+		return false;
+
+	uint64_t start = ar->data_start;
+	uint64_t off = ((struct afa_descriptor *)data)->off;
+	size_t sz = data->size;
+	if (start > ar->file_size || off > ar->file_size - start || sz > ar->file_size - start - off) {
+		WARNING("AFA entry out of bounds in '%s'", ar->filename ? ar->filename : "<afa>");
+		return false;
+	}
+
+	if (ar->ar.mmapped) {
+		data->data = (uint8_t*)ar->mmap_ptr + start + off;
+		return true;
+	}
+
+	if (sz == 0) {
+		data->data = xcalloc(1, 1);
+		return true;
+	}
+
+#ifdef __vita__
+	if (ar->vita_fd >= 0) {
+		data->data = malloc(sz);
+		if (!data->data || !afa_vita_read_at(ar->vita_fd, start + off, data->data, sz)) {
+			WARNING("Failed to load AFA entry %d in '%s'", data->no, ar->filename);
+			free(data->data);
+			data->data = NULL;
+			return false;
+		}
+		return true;
+	}
+#endif
+#if !defined(_WIN32) && !defined(__SWITCH__)
+	if (!ar->f) {
+		WARNING("Failed to read '%s': archive file is closed", ar->filename ? ar->filename : "<afa>");
+		return false;
+	}
+	int fd = fileno(ar->f);
+	if (fd < 0) {
+		WARNING("Failed to read '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+		return false;
+	}
+	data->data = xmalloc(sz);
+	size_t done = 0;
+	while (done < sz) {
+		ssize_t n = pread(fd, data->data + done, sz - done, (off_t)(start + off + done));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			WARNING("Failed to read '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+			free(data->data);
+			data->data = NULL;
+			return false;
+		}
+		if (n == 0) {
+			WARNING("Failed to read '%s': unexpected EOF", ar->filename ? ar->filename : "<afa>");
+			free(data->data);
+			data->data = NULL;
+			return false;
+		}
+		done += (size_t)n;
+	}
+#else
+#ifdef _WIN32
+	if (!ar->f || _fseeki64(ar->f, (__int64)(start + off), SEEK_SET) != 0) {
+#else
+	if (!ar->f || fseeko(ar->f, (off_t)(start + off), SEEK_SET) != 0) {
+#endif
+		WARNING("Failed to seek '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+		return false;
+	}
+
+	data->data = xmalloc(sz);
+	if (fread(data->data, sz, 1, ar->f) != 1) {
+		WARNING("Failed to read '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
+		free(data->data);
+		data->data = NULL;
+		return false;
+	}
+#endif
+
+	return true;
+}
+
+struct archive_data *afa_entry_to_descriptor(struct afa_archive *ar, struct afa_entry *e)
+{
+	struct afa_descriptor *desc = xcalloc(1, sizeof(*desc));
+	desc->data.size = e->size;
+	desc->data.name = strdup(e->name->text);
+	desc->data.no = e->no;
+	desc->data.archive = &ar->ar;
+	desc->off = e->off;
+	return &desc->data;
+}
+
+static struct archive_data *afa_copy_descriptor(struct archive_data *data)
+{
+	struct afa_descriptor *copy = xmalloc(sizeof(*copy));
+	_archive_copy_descriptor_ip(&copy->data, data);
+	copy->off = ((struct afa_descriptor *)data)->off;
+	return &copy->data;
+}
+
+struct archive_data *afa_load_entry(struct afa_archive *ar, struct afa_entry *entry)
+{
+	if (!entry)
+		return NULL;
+	struct archive_data *data = afa_entry_to_descriptor(ar, entry);
+	if (!afa_load_file(data)) {
+		afa_free_data(data);
+		return NULL;
+	}
+	return data;
+}
+
+static struct archive_data *afa_get_by_entry(struct afa_archive *ar, struct afa_entry *entry)
+{
+	return afa_load_entry(ar, entry);
+}
+
+static struct archive_data *afa_get(struct archive *_ar, int no)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	return afa_get_by_entry(ar, afa_get_entry_by_number(ar, no));
+}
+
+static struct archive_data *afa_get_by_name(struct archive *_ar, const char *name)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	return afa_get_by_entry(ar, afa_get_entry_by_name(ar, name));
+}
+
+static struct archive_data *afa_get_by_basename(struct archive *_ar, const char *name)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	return afa_get_by_entry(ar, afa_get_entry_by_basename(ar, name));
+}
+
+static void afa_for_each(struct archive *_ar, void (*iter)(struct archive_data *data, void *user), void *user)
+{
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	for (uint32_t i = 0; i < ar->nr_files; i++) {
+		struct archive_data *data = afa_entry_to_descriptor(ar, &ar->files[i]);
+		iter(data, user);
+		afa_free_data(data);
+	}
+}
+
+static void afa_free_data(struct archive_data *data)
+{
+	if (!data)
+		return;
+	if (data->data && (!data->archive || !data->archive->mmapped))
+		free(data->data);
+	free(data->name);
+	free(data);
+}
+
+static void afa_free(struct archive *_ar)
+{
+	if (!_ar)
+		return;
+	struct afa_archive *ar = (struct afa_archive*)_ar;
+	if (ar->files) {
+		for (uint32_t i = 0; i < ar->nr_files; i++) {
+			if (ar->files[i].name)
+				free_string(ar->files[i].name);
+		}
+	}
+#ifndef _WIN32
+	if (ar->ar.mmapped && ar->mmap_ptr && ar->mmap_ptr != MAP_FAILED)
+		munmap(ar->mmap_ptr, (size_t)ar->file_size);
+#endif
+#ifdef __vita__
+	if (ar->vita_fd >= 0)
+		sceIoClose(ar->vita_fd);
+#endif
+	if (ar->f)
+		fclose(ar->f);
+	if (ar->name_index)
+		ht_free(ar->name_index);
+	if (ar->basename_index)
+		ht_free(ar->basename_index);
+	if (ar->number_index)
+		ht_free_int(ar->number_index);
+	free(ar->filename);
+	free(ar->files);
+	free(ar);
+}
+
+static bool afa_read_entry(struct buffer *in, struct afa_archive *ar, struct afa_entry *entry,
+			   int *error, string_conv_fun conv)
+{
+	if (buffer_remaining(in) < 8) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+	int32_t name_len = buffer_read_int32(in);
+	int32_t padded_len = buffer_read_int32(in);
+	if (name_len < 0 || padded_len < 0 || (size_t)padded_len > buffer_remaining(in)) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+	size_t raw_len = (uint32_t)name_len <= (uint32_t)padded_len ? (size_t)name_len : (size_t)padded_len;
+	entry->name = conv(buffer_strdata(in), raw_len);
+	buffer_skip(in, (size_t)padded_len);
+	if (!entry->name) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+	entry->name->size = strlen(entry->name->text);
+
+	size_t meta_bytes = ar->has_number ? 20 : 16;
+	if (buffer_remaining(in) < meta_bytes) {
+		free_string(entry->name);
+		entry->name = NULL;
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	if (ar->has_number) {
+		// XXX: Oyako Rankan is AFAv1 but all IDs are 0, which breaks load_file.
+		//      English version of RanceQuestAFF.afa is similar (one ID is 3, rest 0).
+		//      We revert to using negative sequential indices in these cases
+		int32_t raw_no = buffer_read_int32(in);
+		int32_t no = raw_no > INT32_MIN ? raw_no - 1 : -1;
+		if (no >= 0) {
+			entry->no = no;
+		} else {
+			entry->no = -entry->no;
+		}
+	}
+	entry->unknown0 = buffer_read_int32(in);
+	entry->unknown1 = buffer_read_int32(in);
+
+	entry->off = buffer_read_int32(in);
+	entry->size = buffer_read_int32(in);
+	return true;
+}
+
+static bool afa_determine_has_number(struct afa_archive *ar, struct buffer *in)
+{
+	if (ar->version == 1)
+		return true;
+	// The presence or absence of the ID field cannot be determined from the
+	// file header, so we need to scan the file table.
+	uint32_t nr_files = ar->nr_files;
+	while (nr_files--) {
+		if (buffer_remaining(in) < 8)
+			return false;
+		buffer_skip(in, 4);
+		int32_t name_len = buffer_read_int32(in);
+		if (name_len < 0 || buffer_remaining(in) < (size_t)name_len + 20)
+			return false;
+		buffer_skip(in, (size_t)name_len + 20);
+	}
+	return buffer_remaining(in) == 0;
+}
+
+static bool afa_read_file_table(FILE *f, struct afa_archive *ar, int *error, string_conv_fun conv)
+{
+	uint32_t csize = ar->compressed_size;
+	if (ar->data_start < 44 || csize > ar->data_start - 44 ||
+	    ar->uncompressed_size > 256u * 1024u * 1024u ||
+	    ar->nr_files > ar->uncompressed_size / 24 + 1) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+	uint8_t *buf = malloc((size_t)csize + 16);
+	uint8_t *table = malloc(ar->uncompressed_size ? ar->uncompressed_size : 1);
+	if (!buf || !table) {
+		*error = ARCHIVE_FILE_ERROR;
+		goto exit_err;
+	}
+	if (fseek(f, 44, SEEK_SET) != 0 || (csize > 0 && fread(buf, csize, 1, f) != 1)) {
+		*error = ARCHIVE_FILE_ERROR;
+		goto exit_err;
+	}
+
+	if (!zlib_decompress_exact(table, ar->uncompressed_size, buf, csize)) {
+		// Some fan-patched archives write exact compressed_size at offset 32 without +16.
+		uint64_t avail = ar->data_start - 44;
+		if ((uint64_t)csize + 16 <= avail && fread(buf + csize, 16, 1, f) == 1
+				&& zlib_decompress_exact(table, ar->uncompressed_size, buf, csize + 16)) {
+			ar->compressed_size = csize + 16;
+		} else {
+			*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+			goto exit_err;
+		}
+	}
+
+	// Release the compressed index before allocating entries and filenames.
+	free(buf);
+	buf = NULL;
+	struct buffer r;
+	buffer_init(&r, table, ar->uncompressed_size);
+	ar->has_number = afa_determine_has_number(ar, &r);
+	ar->sequential_numbers = ar->has_number;
+	buffer_seek(&r, 0);
+	ar->files = xcalloc(ar->nr_files ? ar->nr_files : 1, sizeof(struct afa_entry));
+	for (uint32_t i = 0; i < ar->nr_files; i++) {
+		ar->files[i].no = i;
+		if (!afa_read_entry(&r, ar, &ar->files[i], error, conv)) {
+			for (uint32_t j = 0; j < i; j++) {
+				free_string(ar->files[j].name);
+			}
+			free(ar->files);
+			ar->files = NULL;
+			goto exit_err;
+		}
+		if (ar->files[i].no != (int32_t)i)
+			ar->sequential_numbers = false;
+	}
+
+	// XXX: Fix for fan-patched Daiteikoku, which stores ID 765059456 on all files
+	//      (breaks load_file)
+	if (ar->has_number && ar->nr_files > 1) {
+		bool all_same = true;
+		for (uint32_t i = 1; all_same && i < ar->nr_files; i++) {
+			if (ar->files[i].no != ar->files[0].no)
+				all_same = false;
+		}
+		if (all_same) {
+			WARNING("AFA file IDs are all identical; falling back to sequential indices");
+			for (uint32_t i = 0; i < ar->nr_files; i++)
+				ar->files[i].no = i;
+			ar->sequential_numbers = true;
+		}
+	}
+
+	free(table);
+	return true;
+exit_err:
+	free(buf);
+	free(table);
+	return false;
+}
+
+bool afa3_read_metadata(char *hdr, FILE *f, struct afa_archive *ar, int *error, string_conv_fun conv);
+
+static bool afa_read_data_header(FILE *f, const struct afa_archive *ar, char *buf)
+{
+#ifdef __vita__
+	if (ar->vita_fd >= 0)
+		return afa_vita_read_at(ar->vita_fd, ar->data_start, buf, 8);
+#endif
+#ifdef _WIN32
+	if (_fseeki64(f, (__int64)ar->data_start, SEEK_SET) != 0)
+#else
+	if (fseeko(f, (off_t)ar->data_start, SEEK_SET) != 0)
+#endif
+		return false;
+	return fread(buf, 8, 1, f) == 1;
+}
+
+static bool afa_read_metadata(FILE *f, struct afa_archive *ar, int *error, string_conv_fun conv)
+{
+	char buf[44];
+	if (fread(buf, 44, 1, f) != 1) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+
+#ifndef __vita__ // afa_vita_open already queried the 64-bit size.
+#ifdef _WIN32
+	if (_fseeki64(f, 0, SEEK_END) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+	__int64 fsize = _ftelli64(f);
+	if (fsize < 44 || _fseeki64(f, 0, SEEK_SET) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+#else
+	if (fseeko(f, 0, SEEK_END) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+	off_t fsize = ftello(f);
+	if (fsize < 44 || fseeko(f, 0, SEEK_SET) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+#endif
+	ar->file_size = (uint64_t)fsize;
+#endif
+
+	if (strncmp(buf, "AFAH", 4)) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	if (strncmp(buf+8, "AlicArch", 8)) {
+		if (LittleEndian_getDW((uint8_t*)buf, 8) == 3) {
+			return afa3_read_metadata(buf, f, ar, error, conv);
+		}
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	if (strncmp(buf+28, "INFO", 4) ||
+	    LittleEndian_getDW((uint8_t*)buf, 4) != 0x1c) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	uint32_t info_size = (uint32_t)LittleEndian_getDW((uint8_t*)buf, 32);
+	if (info_size < 16) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	ar->version = LittleEndian_getDW((uint8_t*)buf, 16);
+	ar->unknown = LittleEndian_getDW((uint8_t*)buf, 20);
+	ar->data_start = LittleEndian_getDW((uint8_t*)buf, 24);
+	ar->compressed_size = info_size - 16;
+	ar->uncompressed_size = LittleEndian_getDW((uint8_t*)buf, 36);
+	ar->nr_files = LittleEndian_getDW((uint8_t*)buf, 40);
+
+	if ((uint64_t)ar->data_start + 8 > ar->file_size || !afa_read_data_header(f, ar, buf)) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+
+	if (strncmp(buf, "DATA", 4)) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	ar->data_size = LittleEndian_getDW((uint8_t*)buf, 4);
+	if ((uint64_t)ar->data_start + (uint64_t)ar->data_size > ar->file_size) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		return false;
+	}
+
+	return afa_read_file_table(f, ar, error, conv);
+}
+
+struct afa_archive *afa_open_conv(const char *file, int flags, int *error,
+				  struct string *(*conv)(const char*,size_t))
+{
+#if defined(_WIN32) || defined(__SWITCH__) || defined(__vita__) || defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+	flags &= ~ARCHIVE_MMAP;
+#endif
+	FILE *fp;
+	struct afa_archive *ar = xcalloc(1, sizeof(struct afa_archive));
+	ar->ar.type = ARCHIVE_AFA;
+#ifdef __vita__
+	ar->vita_fd = -1;
+	if (!afa_vita_open(ar, file)) {
+		*error = ARCHIVE_FILE_ERROR;
+		goto exit_err;
+	}
+#endif
+
+	if (!(fp = file_open_utf8(file, "rb"))) {
+		WARNING("fopen failed: %s", strerror(errno));
+		*error = ARCHIVE_FILE_ERROR;
+		goto exit_err;
+	}
+	if (!afa_read_metadata(fp, ar, error, conv)) {
+		WARNING("afa_read_metadata failed");
+		fclose(fp);
+		goto exit_err;
+	}
+#ifdef __vita__
+	if (ar->vita_fd >= 0) {
+		fclose(fp);
+		fp = NULL;
+	}
+#endif
+	if (flags & ARCHIVE_MMAP) {
+		if (fclose(fp)) {
+			WARNING("fclose failed: %s", strerror(errno));
+			*error = ARCHIVE_FILE_ERROR;
+			goto exit_err;
+		}
+
+		int fd = open(file, O_RDONLY);
+		if (fd < 0) {
+			WARNING("open failed: %s", strerror(errno));
+			*error = ARCHIVE_FILE_ERROR;
+			goto exit_err;
+		}
+		ar->mmap_ptr = mmap(0, (size_t)ar->file_size, PROT_READ, MAP_SHARED, fd, 0);
+		close(fd);
+		if (ar->mmap_ptr == MAP_FAILED) {
+			ar->mmap_ptr = NULL;
+			WARNING("mmap failed: %s", strerror(errno));
+			*error = ARCHIVE_FILE_ERROR;
+			goto exit_err;
+		}
+		ar->ar.mmapped = true;
+	} else {
+		ar->f = fp;
+	}
+	ar->filename = strdup(file);
+	ar->ar.ops = &afa_archive_ops;
+	ar->ar.conv = conv;
+	return ar;
+exit_err:
+	afa_free(&ar->ar);
+	return NULL;
+}
+
+struct afa_archive *afa_open(const char *file, int flags, int *error)
+{
+	return afa_open_conv(file, flags, error, sys4_source_make_string);
+}

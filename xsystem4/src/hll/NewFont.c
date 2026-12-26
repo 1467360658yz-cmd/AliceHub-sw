@@ -1,0 +1,243 @@
+/* Copyright (C) 2024 Nunuhara Cabbage <nunuhara@haniwa.technology>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <http://gnu.org/licenses/>.
+ */
+
+#include <math.h>
+#include <string.h>
+
+#include "system4/utfsjis.h"
+#include "gfx/font.h"
+#include "sact.h"
+#include "sprite.h"
+#include "vm/page.h"
+#include "xsystem4.h"
+#include "hll.h"
+
+static Point NewFont_cursor = { 0, 0 };
+static int NewFont_y_pad = 0;
+static int NewFont_base_size = 0;
+static int NewFont_eff_size = 0;
+static int NewFont_track_sp = -1;
+static int NewFont_track_raw_y = -1;
+static int NewFont_track_eff_y = 0;
+static int NewFont_track_bottom = 0;
+static struct text_render_metrics NewFont_metrics = {0};
+static struct text_render_metrics NewFont_shadow_metrics = {0};
+
+// XXX: not used
+//static void NewFont_AlphaComposite(int dst_sp, int dst_x, int dst_y, int src_sp, int src_x, int src_y, int w, int h)
+
+static int NewFont_SetTextMetrics(struct page **_tm)
+{
+	union vm_value *tm = (*_tm)->values;
+	float edge_width = max(tm[6].i, max(tm[7].i, max(tm[8].i, tm[9].i)));
+	enum font_weight weight = gfx_int_to_font_weight(tm[4].i);
+	float base_size = (float)tm[3].i;
+	float eff_size = gfx_scale_modifier_font_size(base_size);
+	struct font_size *font_size = gfx_font_get_size(tm[5].i, eff_size);
+	NewFont_y_pad = gfx_get_fnl_substitute_y_pad(tm[5].i, eff_size);
+	NewFont_base_size = max(1, (int)ceilf(base_size));
+	NewFont_eff_size = max(1, (int)ceilf(eff_size + 2.0f * edge_width));
+	NewFont_metrics = (struct text_render_metrics) {
+		.color = {
+			.r = tm[0].i,
+			.g = tm[1].i,
+			.b = tm[2].i,
+			.a = 255
+		},
+		.weight = weight,
+		.edge_width = 0,
+		.scale_x = 1.f,
+		.space_scale_x = 1.f,
+		.font_spacing = 0.f,
+		.edge_spacing = 0.f,
+		.mode = edge_width < 0.1 ? RENDER_COPY : RENDER_BLENDED,
+		.font_size = font_size
+	};
+	NewFont_shadow_metrics = (struct text_render_metrics) {
+		.color = {
+			.r = tm[10].i,
+			.g = tm[11].i,
+			.b = tm[12].i,
+			.a = 255
+		},
+		.weight = weight,
+		.edge_width = edge_width,
+		.scale_x = 1.f,
+		.space_scale_x = 1.f,
+		.font_spacing = 0.f,
+		.edge_spacing = 0.f,
+		.mode = RENDER_COPY,
+		.font_size = font_size
+	};
+
+	return 1;
+}
+
+static void NewFont_SetTextX(int x)
+{
+	NewFont_cursor.x = x;
+}
+
+static void NewFont_SetTextY(int y)
+{
+	NewFont_cursor.y = y;
+}
+
+static int NewFont_GetTextX(void)
+{
+	return NewFont_cursor.x;
+}
+
+static int NewFont_GetTextY(void)
+{
+	return NewFont_cursor.y;
+}
+
+static void NewFont_SetTextPos(int x, int y)
+{
+	NewFont_cursor.x = x;
+	NewFont_cursor.y = y;
+}
+
+static void NewFont_GetTextPos(int *x, int *y)
+{
+	*x = NewFont_cursor.x;
+	*y = NewFont_cursor.y;
+}
+
+static int newfont_effective_y(int sp_no, int raw_y, int tex_h)
+{
+	if (NewFont_eff_size <= NewFont_base_size || NewFont_base_size <= 0)
+		return raw_y;
+	if (sp_no != NewFont_track_sp || raw_y < NewFont_track_raw_y) {
+		NewFont_track_sp = sp_no;
+		NewFont_track_raw_y = raw_y;
+		NewFont_track_eff_y = raw_y;
+		NewFont_track_bottom = raw_y + NewFont_eff_size;
+		return raw_y;
+	}
+	if (raw_y == NewFont_track_raw_y) {
+		if (NewFont_track_eff_y + NewFont_eff_size > NewFont_track_bottom)
+			NewFont_track_bottom = NewFont_track_eff_y + NewFont_eff_size;
+		return NewFont_track_eff_y;
+	}
+	int orig_gap = max(0, (raw_y - NewFont_track_raw_y) - NewFont_base_size);
+	int eff_y = max(raw_y, NewFont_track_bottom + orig_gap);
+	if (tex_h > 0 && eff_y + NewFont_eff_size > tex_h) {
+		int clamped = max(NewFont_track_bottom, tex_h - NewFont_eff_size);
+		eff_y = max(raw_y, min(eff_y, clamped));
+	}
+	NewFont_track_raw_y = raw_y;
+	NewFont_track_eff_y = eff_y;
+	NewFont_track_bottom = eff_y + NewFont_eff_size;
+	return eff_y;
+}
+
+static int NewFont_DrawChar(int sp_no, int c)
+{
+	struct sact_sprite *sp = sact_get_sprite(sp_no);
+	if (!sp)
+		return 0;
+
+	char text[3] = { c & 0xff, c >> 8, 0 };
+	struct texture *t = sprite_get_texture(sp);
+	int eff_y = newfont_effective_y(sp_no, NewFont_cursor.y, t ? t->h : 0);
+	NewFont_metrics.x = NewFont_cursor.x;
+	NewFont_metrics.y = eff_y + NewFont_y_pad;
+	_gfx_render_text(t, text, &NewFont_metrics);
+	sprite_dirty(sp);
+	return 1;
+}
+
+static int NewFont_DrawShadowChar(int sp_no, int c)
+{
+	struct sact_sprite *sp = sact_get_sprite(sp_no);
+	if (!sp)
+		return 0;
+
+	char text[3] = { c & 0xff, c >> 8, 0 };
+	struct texture *t = sprite_get_texture(sp);
+	int eff_y = newfont_effective_y(sp_no, NewFont_cursor.y, t ? t->h : 0);
+	NewFont_shadow_metrics.x = NewFont_cursor.x;
+	NewFont_shadow_metrics.y = eff_y + NewFont_y_pad;
+	_gfx_render_text(t, text, &NewFont_shadow_metrics);
+	sprite_dirty(sp);
+	return 1;
+}
+
+static uint32_t newfont_decode_vm_char(int c)
+{
+	if (c <= 0)
+		return 0;
+	if ((c & ~0xff) == 0 && c < 0x80)
+		return (uint32_t)c;
+	char text[3] = { (char)(c & 0xff), (char)((c >> 8) & 0xff), 0 };
+	int unicode = 0;
+	if (mai_sjis_char2unicode(text, &unicode) && unicode > 0)
+		return (uint32_t)unicode;
+	return (uint32_t)c;
+}
+
+static uint32_t newfont_encode_sjis_code(int c)
+{
+	if (c <= 0)
+		return 0;
+	char text[3] = { (char)(c & 0xff), (char)((c >> 8) & 0xff), 0 };
+	return sjis_code(text);
+}
+
+static int NewFont_MeasureChar(int c1, int c2)
+{
+	struct font_size *size = NewFont_metrics.font_size;
+	if (!size || !size->font)
+		return 0;
+	uint32_t u1 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c1) : newfont_encode_sjis_code(c1);
+	uint32_t u2 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c2) : newfont_encode_sjis_code(c2);
+	return ceilf(size->font->size_char_kerning(size, u1, u2));
+}
+
+// XXX: not used
+//static void NewFont_MultiplyAlphaByOriginalImageAlpha(int dst_sp, int dst_x, int dst_y, int src_sp, int src_x, int src_y, int w, int h)
+
+static void NewFont_ModuleFini(void)
+{
+	NewFont_cursor = (Point){ 0, 0 };
+	NewFont_y_pad = 0;
+	NewFont_base_size = 0;
+	NewFont_eff_size = 0;
+	NewFont_track_sp = -1;
+	NewFont_track_raw_y = -1;
+	NewFont_track_eff_y = 0;
+	NewFont_track_bottom = 0;
+	memset(&NewFont_metrics, 0, sizeof(NewFont_metrics));
+	memset(&NewFont_shadow_metrics, 0, sizeof(NewFont_shadow_metrics));
+}
+
+HLL_LIBRARY(NewFont,
+	HLL_EXPORT(_ModuleFini, NewFont_ModuleFini),
+	HLL_TODO_EXPORT(AlphaComposite, NewFont_AlphaComposite),
+	HLL_EXPORT(SetTextMetrics, NewFont_SetTextMetrics),
+	HLL_EXPORT(SetTextX, NewFont_SetTextX),
+	HLL_EXPORT(SetTextY, NewFont_SetTextY),
+	HLL_EXPORT(GetTextX, NewFont_GetTextX),
+	HLL_EXPORT(GetTextY, NewFont_GetTextY),
+	HLL_EXPORT(SetTextPos, NewFont_SetTextPos),
+	HLL_EXPORT(GetTextPos, NewFont_GetTextPos),
+	HLL_EXPORT(DrawChar, NewFont_DrawChar),
+	HLL_EXPORT(DrawShadowChar, NewFont_DrawShadowChar),
+	HLL_EXPORT(MeasureChar, NewFont_MeasureChar),
+	HLL_TODO_EXPORT(MultiplyAlphaByOriginalImageAlpha, NewFont_MultiplyAlphaByOriginalImageAlpha)
+);

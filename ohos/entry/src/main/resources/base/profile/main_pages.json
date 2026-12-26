@@ -1,0 +1,9 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/GameDetailPage",
+    "pages/GamePage",
+    "pages/SettingsPage",
+    "pages/Rance10UidPage"
+  ]
+}
